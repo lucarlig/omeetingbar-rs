@@ -19,8 +19,10 @@ Measured on one laptop (Apple M1 Pro, Arch Linux ARM) with one Google account an
 | Peak of one calendar check | 76 MB | 4 MB, or 8 MB when it asks the network |
 | Private memory in that peak | 40 MB | 0.4 MB, or 2.7 MB |
 
-A check runs once a minute. It reads a local copy and ends after some 15 ms. Every fifth one asks the
-network and takes a second or two. Most of the peak is the program file and shared system libraries,
+Nothing runs on a fixed interval. A check runs when something is due or happens: the next refresh (every
+5 minutes, since neither Google nor iCal feeds can call a laptop), midnight, waking from sleep, the
+network coming back, a changed setting, a new login, or opening the agenda. One that asks the network
+takes a second or two, any other some 15 ms. Most of the peak is the program file and shared system libraries,
 which Linux can drop when it needs the memory.
 
 The bar entry, the popup and the alert are still QML, because the Omarchy shell only loads QML. They
@@ -87,8 +89,8 @@ in the file show up in the bar's tooltip.
 | `ics_urls` | `[]` | iCal links for `ics`; treated as secrets |
 | `include_google_calendar` | `false` | With `ics`: read Google as well |
 | `lookahead_minutes` | `10080` | How far ahead to look, at most 30 days |
-| `refresh_seconds` | `300` | How often Google and the feeds are asked; a click on refresh asks at once |
-| `fetch_interval_seconds` | `60` | How often a check runs, 5 to 900 |
+| `refresh_seconds` | `300` | How often Google and the feeds are asked. A click on refresh asks at once, and so does opening the agenda after more than a minute |
+| `fetch_interval_seconds` | `60` | After a failed check, try again this soon, 5 to 900; doubles up to 15 minutes |
 | `alert_lead_seconds` | `60` | Alert this long before the start |
 | `auto_dismiss_seconds` | `90` | The alert closes after this long; `0` for 10 minutes |
 | `grace_seconds` | `300` | A meeting that started this long ago still alerts |

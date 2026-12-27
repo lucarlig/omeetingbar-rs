@@ -1,5 +1,6 @@
-//! One run: read the calendars, write the cache, end. The service starts one
-//! every `fetch_interval_seconds`.
+//! One run: read the calendars, write the cache, end. The cache says when the
+//! next run is due; the service starts it then, or earlier when something
+//! happens, such as the network coming back.
 
 use std::env;
 use std::os::unix::process::parent_id;
@@ -7,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::thread;
 
+use chrono::Days;
 use serde_json::{Value, json};
 
 use crate::config::{self, Config};
@@ -16,6 +18,10 @@ use crate::{cache, demo, diagnose, feeds, google, inject, msg};
 
 /// 2: the cache is the whole agenda, with finished and declined meetings in it.
 const SCHEMA_VERSION: i64 = 2;
+
+/// The bar calls a cache outdated that is much older than this.
+const LONGEST_PAUSE: i64 = 900;
+const SHORTEST_PAUSE: i64 = 5;
 
 const HELP: &str = "\
 Usage: omeetingbar fetch [options]
@@ -99,6 +105,7 @@ pub fn read(
             events: demo::events(now),
             refreshed_at: now,
             refresh_ok_at: now,
+            due: Some(now + config.refresh_pause()),
             ..Reading::default()
         }),
         "ics" if config.flag("include_google_calendar") => {
@@ -136,6 +143,7 @@ fn combine(
         result.unwrap_or_else(|error| Reading {
             events: if error.keep_stale { old } else { Vec::new() },
             failure: error.message,
+            retry: true,
             ..Reading::default()
         })
     };
@@ -146,6 +154,8 @@ fn combine(
         let gap = if all.failure.is_empty() { "" } else { "; " };
         all.failure = format!("{}{gap}{}", all.failure, google.failure);
     }
+    all.due = all.due.into_iter().chain(google.due).min();
+    all.retry |= google.retry;
     all.refreshed_at = google.refreshed_at;
     all.refresh_ok_at = google.refresh_ok_at;
     all
@@ -214,6 +224,17 @@ fn write_run(options: &Options, config: &Config, cache: &Value, now: i64) -> Res
     Ok(payload["error"].as_str().unwrap_or_default().to_string())
 }
 
+/// When the service is to start the next run. After a failure that is soon, then
+/// less and less often.
+fn next_check(config: &Config, now: i64, due: Option<i64>, failures: i64) -> i64 {
+    // The agenda shows other days from midnight on.
+    let midnight = event::midnight(event::local_time(now).date() + Days::new(1));
+    let retry = (failures > 0)
+        .then(|| now + (config.int("fetch_interval_seconds") << (failures - 1).min(4)).min(LONGEST_PAUSE));
+    let next = due.into_iter().chain(retry).fold(midnight.min(now + LONGEST_PAUSE), i64::min);
+    next.max(now + SHORTEST_PAUSE)
+}
+
 fn agenda(
     options: &Options,
     config: &Config,
@@ -260,6 +281,7 @@ fn agenda(
                 events,
                 refreshed_at: stamp("refreshed_at"),
                 refresh_ok_at: stamp("refresh_ok_at"),
+                retry: true,
                 ..Reading::default()
             }
         }
@@ -278,6 +300,8 @@ fn agenda(
     }
     warnings.retain(|warning| !warning.is_empty());
 
+    let failures = if reading.retry { stamp("failures") + 1 } else { 0 };
+
     let mut payload = json!({
         "schema": SCHEMA_VERSION,
         "backend": backend,
@@ -287,6 +311,8 @@ fn agenda(
         "generated_at": now,
         "refreshed_at": reading.refreshed_at,
         "refresh_ok_at": reading.refresh_ok_at,
+        "next_check_at": next_check(config, now, reading.due, failures),
+        "failures": failures,
         "events": events,
     });
     if stale {
@@ -301,4 +327,25 @@ fn agenda(
         payload["settings"] = Value::Object(config.settings.clone());
     }
     payload
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_next_check_waits_for_what_is_due() {
+        let config = Config::load(Path::new("/nonexistent"), &json!({}));
+        let noon = event::midnight("2026-03-02".parse().unwrap()) + 43_200;
+        let after = |now: i64, due: Option<i64>, failures| {
+            next_check(&config, now, due.map(|due| now + due), failures) - now
+        };
+        assert_eq!(after(noon, Some(300), 0), 300);
+        assert_eq!(after(noon, Some(-20), 0), SHORTEST_PAUSE, "overdue");
+        assert_eq!(after(noon, Some(86_400), 0), LONGEST_PAUSE);
+        assert_eq!(after(noon + 43_200 - 40, Some(300), 0), 40, "midnight");
+        let retries: Vec<i64> = [1, 2, 3, 4, 5, 60].map(|failures| after(noon, None, failures)).into();
+        assert_eq!(retries, [60, 120, 240, 480, 900, 900]);
+        assert_eq!(after(noon, Some(200), 9), 200, "one source failed, the other is due");
+    }
 }

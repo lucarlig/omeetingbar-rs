@@ -64,6 +64,7 @@ BarWidget {
   property string cacheWarning: ""
   property bool cacheStale: false
   property real cacheGeneratedAt: 0
+  property real cacheRefreshedAt: 0
   // The whole two-day agenda, finished and declined occurrences included
   // (invariant 5). This is what the popup renders; the bar label speaks for
   // the `alertable` view below.
@@ -77,11 +78,10 @@ BarWidget {
   readonly property real nowSec: Math.floor(wallClock.date.getTime() / 1000)
 
   // A cache nobody refreshes any more still parses fine, so the widget would
-  // happily show yesterday's list. The service writes every minute by
-  // default; well past that means it is not running, and the alert will not
+  // happily show yesterday's list. The service writes at least every
+  // 15 minutes; well past that means it is not running, and the alert will not
   // fire either — say so instead of looking healthy. The longest gap a
-  // running service leaves is 900 s (fetch_interval_seconds is capped there,
-  // and so is the failure backoff) plus the run itself, which the watchdog
+  // running service leaves is 900 s (see nextFetchAt in Service.qml) plus the run itself, which the watchdog
   // ends at 60 s; the margin keeps a healthy cache from being flagged for a
   // few seconds at the end of every slow cycle.
   readonly property real cacheAge: cacheGeneratedAt > 0 ? nowSec - cacheGeneratedAt : -1
@@ -220,6 +220,9 @@ BarWidget {
   // this widget.
   readonly property bool opened: popupLoader.item ? popupLoader.item.opened === true : false
   readonly property bool popoutSwitchClosing: popupLoader.item ? popupLoader.item.popoutSwitchClosing === true : false
+
+  // Whoever opens the agenda wants to see it as it is now.
+  onOpenedChanged: if (root.opened && Date.now() / 1000 - root.cacheRefreshedAt > 60) root.requestRefresh()
 
   function open() {
     // The Loader is synchronous, so the item exists by the next statement.
@@ -506,6 +509,7 @@ BarWidget {
     }
     var generatedAt = Number(json.generated_at)
     if (!isFinite(generatedAt) || generatedAt < 0) generatedAt = 0
+    root.cacheRefreshedAt = Number(json.refreshed_at) || 0
     var list = parseEvents(json.events)
     var warning = shortError(warningOf(json))
     var error = shortError(json.error)

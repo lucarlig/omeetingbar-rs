@@ -260,8 +260,18 @@ pub fn login(client_file: Option<&Path>) -> Result<(), String> {
     let saved = json!({"client_id": id, "client_secret": secret, "refresh_token": token});
     cache::write(&path(), &saved).map_err(|error| format!("{}: {error}", path().display()))?;
     forget_calendars();
-    println!("Signed in. The bar follows with its next refresh.");
+    println!("Signed in.");
+    refresh_bar();
     Ok(())
+}
+
+/// Tells the running bar, if there is one.
+fn refresh_bar() {
+    let _ = Command::new("omarchy-shell")
+        .args(["omeetingbar", "refresh"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
 }
 
 /// The code from the browser's request; None for any other request, such as one

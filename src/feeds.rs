@@ -244,6 +244,8 @@ pub fn read(
         }
         reading.events.extend(kept);
     }
+    reading.retry = !failures.is_empty();
+    reading.due = Some(oldest + config.refresh_pause());
     if !failures.is_empty() {
         reading.failure = msg!("icsProblems", failures.join("; "));
     }

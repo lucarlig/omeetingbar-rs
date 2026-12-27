@@ -1,6 +1,7 @@
 import QtQuick
 import Quickshell
 import Quickshell.Io
+import Quickshell.Networking
 import Quickshell.Wayland
 import qs.Commons
 import "Strings.js" as Strings
@@ -155,9 +156,9 @@ Item {
   // At most 900 s, the backoff's own ceiling below: anything longer was cut
   // to 900 there anyway, and `status` should report the interval in effect.
   readonly property int fetchIntervalSeconds: intConfig("fetch_interval_seconds", 5, 900)
-  // A backend that cannot work at all — google before the first login —
-  // must not start the fetcher every interval for ever. Back off to at most 15 min
-  // while it keeps failing; a single success drops straight back to normal.
+  // Nothing runs on a fixed interval: the cache says when the next run is due
+  // (nextFetchAt). This is the pause after a run that wrote no cache at all; it
+  // doubles up to 15 min while that goes on.
   readonly property int effectiveFetchIntervalSeconds: Math.min(
     root.fetchIntervalSeconds * Math.pow(2, Math.min(root.fetchFailStreak, 4)), 900)
   readonly property int alertLeadSeconds: intConfig("alert_lead_seconds", 0, 3600)
@@ -190,6 +191,10 @@ Item {
   property bool cacheStale: false
   property int cacheGeneratedAt: 0
   property int cacheRefreshedAt: 0
+  // When the program wants to run again, and how many runs in a row had a
+  // source that failed.
+  property int cacheNextCheckAt: 0
+  property int cacheFailures: 0
 
   // Three facts per event id, all persisted:
   //   notified — notification and sound are done, never repeat them
@@ -602,6 +607,9 @@ Item {
     var refreshed = epochOf(parsed.refreshed_at)
     root.cacheGeneratedAt = isFinite(generated) ? generated : 0
     root.cacheRefreshedAt = isFinite(refreshed) ? refreshed : 0
+    var nextCheck = epochOf(parsed.next_check_at)
+    root.cacheNextCheckAt = isFinite(nextCheck) ? nextCheck : 0
+    root.cacheFailures = Math.max(0, Math.round(Number(parsed.failures) || 0))
     root.events = normalizeEvents(parsed.events)
     root.cacheStatus = status
     dropCancelledAlerts()
@@ -954,6 +962,20 @@ Item {
     soundProbe.command = ["/usr/bin/test", "-f", root.soundPath]
     soundProbe.running = true
   }
+
+  // The program knows what it is waiting for: the next refresh, midnight, or
+  // another try after a failure.
+  function nextFetchAt() {
+    if (root.lastFetchAtSec > 0 && root.cacheNextCheckAt > 0
+      && root.cacheGeneratedAt >= root.lastFetchStartedAtSec)
+      return Math.min(root.cacheNextCheckAt, root.cacheGeneratedAt + 900)
+    return root.lastFetchAtSec + root.effectiveFetchIntervalSeconds
+  }
+
+  // The network is back: whatever failed without it is tried again at once.
+  readonly property bool online: Networking.connectivity === NetworkConnectivity.Full
+  property bool networkRefetchPending: false
+  onOnlineChanged: if (root.online) root.networkRefetchPending = true
 
   function runFetch(reason) {
     if (fetchProcess.running) return false
@@ -1748,6 +1770,10 @@ Item {
     if (root.jumpRefetchPending && atSec < root.fireHoldUntilSec) runFetch("clock-jump")
     // A config edit fetches as soon as no other fetch runs (see applyConfig).
     if (root.configRefetchPending) runFetch("config")
+    if (root.networkRefetchPending && !fetchProcess.running) {
+      root.networkRefetchPending = false
+      if (root.cacheFailures > 0 || root.lastFetchOutcome !== "ok") runFetch("network")
+    }
     checkNotifyWatchdog(atSec)
 
     if (root.stateDirty && atSec >= root.saveRetryAtSec && root.saveAttempts < root.maxSaveAttempts) {
@@ -1801,7 +1827,7 @@ Item {
     drainQueue(atSec)
     if (root.stateLoaded) clearEndedToasts(atSec)
 
-    if (atSec - root.lastFetchAtSec >= root.effectiveFetchIntervalSeconds) runFetch("interval")
+    if (atSec >= nextFetchAt()) runFetch("due")
   }
 
   function lastLine(value) {
@@ -1948,7 +1974,9 @@ Item {
         error: root.lastFetchError,
         timeouts: root.fetchTimeoutCount,
         failStreak: root.fetchFailStreak,
-        retryInSeconds: root.effectiveFetchIntervalSeconds
+        failures: root.cacheFailures,
+        nextInSeconds: Math.max(0, nextFetchAt() - atSec),
+        online: root.online
       },
       settings: {
         alertLeadSeconds: root.alertLeadSeconds,
@@ -2097,7 +2125,7 @@ Item {
       // The streak count is deliberately not in the line: it would defeat the
       // dedupe. The backoff step is, so each escalation is visible once.
       var fetchLine = root.lastFetchOutcome + (exitCode === 0 ? "" : " exit=" + exitCode)
-        + (root.fetchFailStreak > 1 ? " retry-in=" + root.effectiveFetchIntervalSeconds + "s" : "")
+        + (root.fetchFailStreak > 1 ? " streak=" + Math.min(root.fetchFailStreak, 5) : "")
       if (fetchLine !== root.lastFetchLogged) {
         root.lastFetchLogged = fetchLine
         root.logState("fetch", fetchLine)

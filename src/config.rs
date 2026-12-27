@@ -35,6 +35,7 @@ const OWN_RULES: &[(&str, Rule)] = &[
     ("include_google_calendar", Rule::Bool),
     ("lookahead_minutes", Rule::Int(0, 30 * 24 * 60)),
     ("refresh_seconds", Rule::Int(0, NO_LIMIT)),
+    ("fetch_interval_seconds", Rule::Int(5, 900)),
     ("alert_lead_seconds", Rule::Int(0, 3600)),
     ("grace_seconds", Rule::Int(0, 3600)),
     ("skip_all_day", Rule::Bool),
@@ -48,7 +49,6 @@ const OWN_RULES: &[(&str, Rule)] = &[
 /// Keys only the QML reads. Checked here all the same: the QML has no way to
 /// tell the user about a typo.
 const VIEW_RULES: &[(&str, Rule)] = &[
-    ("fetch_interval_seconds", Rule::Int(5, 900)),
     ("auto_dismiss_seconds", Rule::Int(0, 600)),
     ("inhibit_lead_seconds", Rule::Int(0, 7200)),
     ("notify", Rule::Bool),
@@ -190,6 +190,7 @@ impl Config {
             // evening that is Monday morning.
             "lookahead_minutes": 10080,
             "refresh_seconds": 300,
+            "fetch_interval_seconds": 60,
             "alert_lead_seconds": 60,
             "grace_seconds": 300,
             "skip_all_day": true,
@@ -201,6 +202,11 @@ impl Config {
         });
         let Value::Object(values) = values else { unreachable!("a literal object") };
         Config { values, settings: Map::new(), warning: String::new(), broken: false }
+    }
+
+    /// How long a source is left alone after it answered.
+    pub fn refresh_pause(&self) -> i64 {
+        self.int("refresh_seconds").max(self.int("fetch_interval_seconds"))
     }
 
     pub fn int(&self, key: &str) -> i64 {

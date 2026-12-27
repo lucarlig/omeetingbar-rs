@@ -263,10 +263,9 @@ impl State {
     fn is_due(&self, config: &Config, now: i64, window_end: i64) -> bool {
         let age = now - self.tried_at;
         let is_fresh = (0..config.int("refresh_seconds")).contains(&age);
-        let worked = self.tried_at == self.ok_at;
         !is_fresh
-            || self.ok_at == 0
-            || (worked && self.until < window_end)
+            || self.tried_at != self.ok_at
+            || self.until < window_end
             || self.excluded != config.excluded()
     }
 
@@ -376,6 +375,8 @@ pub fn read(
         reading.failure = msg!("partialFailure", missing.join("; "));
     }
     reading.events = state.calendars.into_iter().flat_map(|calendar| calendar.events).collect();
+    reading.retry = state.tried_at != state.ok_at;
+    reading.due = (!reading.retry).then(|| state.ok_at + config.refresh_pause());
     reading.refreshed_at = state.tried_at;
     reading.refresh_ok_at = state.ok_at;
     Ok(reading)

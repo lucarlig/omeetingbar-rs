@@ -280,6 +280,10 @@ pub struct Reading {
     /// worked.
     pub refreshed_at: i64,
     pub refresh_ok_at: i64,
+    /// When the sources that worked want to be asked again.
+    pub due: Option<i64>,
+    /// A source failed and is to be asked again soon.
+    pub retry: bool,
 }
 
 /// A source with nothing trustworthy to show. `keep_stale` is false for a state

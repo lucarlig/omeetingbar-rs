@@ -100,8 +100,13 @@ fn configs() {
                 wrong.push(format!("{} {what}\n  ours   {ours}\n  theirs {theirs}", case["file"]));
             }
         };
-        compare("values", config.all(), &case["values"]);
-        compare("settings", Value::Object(config.settings.clone()), &case["settings"]);
+        // Only the original's service used this one.
+        let without_interval = |mut values: Value| {
+            values.as_object_mut().unwrap().remove("fetch_interval_seconds");
+            values
+        };
+        compare("values", without_interval(config.all()), &case["values"]);
+        compare("settings", without_interval(Value::Object(config.settings.clone())), &case["settings"]);
         compare("broken", json!(config.broken), &case["broken"]);
         // The two JSON readers put an error at slightly different places.
         let place = |warning: &str| match (warning.find(" ("), warning.find(") –")) {
