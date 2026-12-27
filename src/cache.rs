@@ -1,7 +1,7 @@
 //! Private files: 0600 in a 0700 directory on tmpfs, replaced in one step.
 
 use std::env;
-use std::fs::{self, DirBuilder, OpenOptions, Permissions};
+use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -22,6 +22,16 @@ pub fn runtime_dir() -> PathBuf {
 pub fn load(path: &Path) -> Value {
     let read = fs::read(path).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok());
     read.filter(Value::is_object).unwrap_or_else(|| json!({}))
+}
+
+/// Holds others off until it is dropped.
+pub fn lock(path: &Path) -> io::Result<File> {
+    if let Some(directory) = path.parent().filter(|directory| !directory.is_dir()) {
+        DirBuilder::new().recursive(true).mode(0o700).create(directory)?;
+    }
+    let file = OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(path)?;
+    file.lock()?;
+    Ok(file)
 }
 
 pub fn write(path: &Path, value: &Value) -> io::Result<()> {

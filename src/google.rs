@@ -73,6 +73,22 @@ fn parse_list(answer: &Value) -> Vec<Listed> {
 /// Every calendar from `window.0` to `window.1`.
 pub fn fetch(excluded: &BTreeSet<String>, window: (i64, i64)) -> Result<Fetched, LoginError> {
     let started = Instant::now();
+    let is_kept = login::has_kept();
+    let fetched = fetch_once(excluded, window, started)?;
+    if fetched.sign_in && is_kept {
+        // Google can end a token early. Only a new one tells whether the user
+        // has to sign in.
+        login::forget_kept();
+        return fetch_once(excluded, window, started);
+    }
+    Ok(fetched)
+}
+
+fn fetch_once(
+    excluded: &BTreeSet<String>,
+    window: (i64, i64),
+    started: Instant,
+) -> Result<Fetched, LoginError> {
     let agent = http::agent();
     let tokens = login::tokens(&agent)?;
     if tokens.is_empty() {

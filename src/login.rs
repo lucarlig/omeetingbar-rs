@@ -3,13 +3,15 @@
 //! * The program's own login (`omeetingbar login`): the default browser asks for
 //!   consent and hands the answer to a port on this machine, as Google wants it
 //!   for desktop apps (RFC 8252, with PKCE). Nothing keeps running.
-//! * Without one, the account in GNOME Online Accounts, over D-Bus.
+//! * Without one, the account in GNOME Online Accounts, over D-Bus. Its helper is
+//!   ended again if it was this program that started it.
 
 use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command, Stdio};
 use std::thread;
@@ -17,6 +19,8 @@ use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use chrono::Utc;
+use rustix::process::{Pid, Signal, kill_process};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use ureq::Agent;
@@ -56,17 +60,38 @@ pub fn tokens(agent: &Agent) -> Result<Vec<Result<String, LoginError>>, LoginErr
     if has_own() {
         return Ok(vec![own_token(agent)]);
     }
-    zbus::block_on(goa_tokens()).map_err(|error| match goa_error(error) {
+    goa_passes().map_err(|error| match goa_error(error) {
         LoginError::Failed(_) => LoginError::Failed(msg!("goaDown", GOA_DIALOG)),
         error => error,
     })
 }
 
+/// Whether the next tokens are ones kept from an earlier run.
+pub fn has_kept() -> bool {
+    !has_own() && kept(&cache::load(&pass_file()), accounts_changed_at(), Utc::now().timestamp()).is_some()
+}
+
+/// Google refused a kept token: the next run gets a new one.
+pub fn forget_kept() {
+    let _ = fs::remove_file(pass_file());
+}
+
 // --- GNOME Online Accounts --------------------------------------------------
 
+//
+// Its helper takes some 25 MB and never ends by itself, but what it hands out is
+// good for up to an hour. So that is kept, and the helper runs only to renew it.
+
 const GOA: &str = "org.gnome.OnlineAccounts";
+/// Started by the helper, for accounts of another kind.
+const GOA_IDENTITY: &str = "org.gnome.Identity";
 const GOA_ACCOUNT: &str = "org.gnome.OnlineAccounts.Account";
 const GOA_OAUTH2: &str = "org.gnome.OnlineAccounts.OAuth2Based";
+
+const PASS_FILE: &str = "goa.json";
+/// A token is not used up to its last second: a check takes a while.
+const MARGIN_SECONDS: i64 = 120;
+const LONGEST_SECONDS: i64 = 3600;
 
 type Interfaces = HashMap<String, HashMap<String, OwnedVariant>>;
 
@@ -80,8 +105,123 @@ fn goa_error(error: zbus::Error) -> LoginError {
     }
 }
 
-async fn goa_tokens() -> zbus::Result<Vec<Result<String, LoginError>>> {
+fn pass_file() -> PathBuf {
+    cache::runtime_dir().join(PASS_FILE)
+}
+
+/// Changes with every account that is added, removed or switched off in GNOME.
+fn accounts_changed_at() -> i64 {
+    let config = env::var_os("XDG_CONFIG_HOME").filter(|dir| !dir.is_empty()).map(PathBuf::from);
+    let file = config.unwrap_or_else(|| config::home().join(".config")).join("goa-1.0/accounts.conf");
+    fs::metadata(file).map_or(0, |info| info.mtime() * 1000 + info.mtime_nsec() / 1_000_000)
+}
+
+/// The tokens of an earlier run, while they are good.
+fn kept(saved: &Value, accounts: i64, now: i64) -> Option<Vec<String>> {
+    let left = saved["until"].as_i64()? - now;
+    // More than Google ever gives means the clock went back since.
+    let is_good = saved["accounts"] == accounts && (1..=LONGEST_SECONDS).contains(&left);
+    let tokens = saved["tokens"].as_array().filter(|_| is_good)?;
+    tokens.iter().map(|token| token.as_str().map(str::to_string)).collect()
+}
+
+fn goa_passes() -> zbus::Result<Vec<Result<String, LoginError>>> {
+    let file = pass_file();
+    // The bar and the clock can ask at the same time: the second one waits here,
+    // and then finds the tokens of the first.
+    let _lock = cache::lock(&file.with_extension("lock"));
+    let (accounts, now) = (accounts_changed_at(), Utc::now().timestamp());
+    let saved = cache::load(&file);
+    if let Some(tokens) = kept(&saved, accounts, now) {
+        return Ok(tokens.into_iter().map(Ok).collect());
+    }
+    let Answer { passes, at, helpers } = zbus::block_on(with_helper(&file, &saved))?;
+    let until = passes.iter().map(|pass| pass.as_ref().map_or(0, |(_, left)| i64::from(*left))).min();
+    let tokens: Vec<Result<String, LoginError>> =
+        passes.into_iter().map(|pass| pass.map(|(token, _)| token)).collect();
+    let good: Vec<&String> = tokens.iter().filter_map(|token| token.as_ref().ok()).collect();
+    match until {
+        // Without the copy, the next run asks the helper again.
+        Some(left) if good.len() == tokens.len() && left > MARGIN_SECONDS => {
+            let until = at + left.min(LONGEST_SECONDS) - MARGIN_SECONDS;
+            let _ = cache::write(
+                &file,
+                &json!({"accounts": accounts, "until": until, "tokens": good, "helpers": helpers}),
+            );
+        }
+        _ => {
+            let _ = cache::write(&file, &json!({"helpers": helpers}));
+        }
+    }
+    Ok(tokens)
+}
+
+type Pass = Result<(String, i32), LoginError>;
+
+struct Answer {
+    passes: Vec<Pass>,
+    at: i64,
+    /// The processes that were told to end.
+    helpers: Vec<u32>,
+}
+
+/// Asks the helper, and ends it if nobody had it running before.
+async fn with_helper(file: &Path, saved: &Value) -> zbus::Result<Answer> {
     let bus = zbus::connection::Builder::session().method_timeout(Duration::from_secs(10)).build().await?;
+    // One from a run that was cut short is this program's as well.
+    let left_over = |pid: u32| saved["helpers"].as_array().is_some_and(|pids| pids.contains(&json!(pid)));
+    let is_ours = async |name| owner(&bus, name).await.is_none_or(left_over);
+    let mut ours = Vec::new();
+    if is_ours(GOA).await {
+        // This order: the second process asks the first at its start, which would
+        // bring it back.
+        ours = if is_ours(GOA_IDENTITY).await { vec![GOA_IDENTITY, GOA] } else { vec![GOA] };
+        call_bus::<u32>(&bus, "StartServiceByName", &(GOA, 0_u32)).await?;
+        // The helper does not wait for its second process, which can take longer
+        // to start than the answers below.
+        let _ = call_bus::<u32>(&bus, "StartServiceByName", &(GOA_IDENTITY, 0_u32)).await;
+    }
+    let helpers = owners(&bus, &ours).await;
+    let _ = cache::write(file, &json!({"helpers": helpers}));
+    let passes = goa_tokens(&bus).await;
+    let now = Utc::now().timestamp();
+    for pid in &helpers {
+        if let Some(pid) = i32::try_from(*pid).ok().and_then(Pid::from_raw) {
+            let _ = kill_process(pid, Signal::TERM);
+        }
+    }
+    Ok(Answer { passes: passes?, at: now, helpers })
+}
+
+async fn call_bus<T>(
+    bus: &zbus::Connection,
+    method: &str,
+    arguments: &(impl serde::Serialize + zbus::zvariant::DynamicType),
+) -> zbus::Result<T>
+where
+    T: serde::de::DeserializeOwned + zbus::zvariant::Type,
+{
+    const BUS: &str = "org.freedesktop.DBus";
+    bus.call_method(Some(BUS), "/org/freedesktop/DBus", Some(BUS), method, arguments)
+        .await?
+        .body()
+        .deserialize()
+}
+
+/// The process behind a name on the bus.
+async fn owner(bus: &zbus::Connection, name: &str) -> Option<u32> {
+    call_bus(bus, "GetConnectionUnixProcessID", &(name,)).await.ok()
+}
+
+async fn owners(bus: &zbus::Connection, names: &[&str]) -> Vec<u32> {
+    let mut pids = Vec::new();
+    for name in names {
+        pids.extend(owner(bus, name).await);
+    }
+    pids
+}
+
+async fn goa_tokens(bus: &zbus::Connection) -> zbus::Result<Vec<Pass>> {
     let answer = bus
         .call_method(
             Some(GOA),
@@ -100,7 +240,7 @@ async fn goa_tokens() -> zbus::Result<Vec<Result<String, LoginError>>> {
     paths.sort_by_key(|path| path.as_str());
     let mut tokens = Vec::new();
     for path in paths {
-        tokens.push(goa_token(&bus, path).await.map_err(goa_error));
+        tokens.push(goa_token(bus, path).await.map_err(goa_error));
     }
     Ok(tokens)
 }
@@ -116,12 +256,11 @@ fn is_google_calendar(interfaces: &Interfaces) -> bool {
     is_google && !is_off && interfaces.contains_key(GOA_OAUTH2)
 }
 
-async fn goa_token(bus: &zbus::Connection, path: &OwnedObjectPath) -> zbus::Result<String> {
+async fn goa_token(bus: &zbus::Connection, path: &OwnedObjectPath) -> zbus::Result<(String, i32)> {
     // Renews the token when it is about to run out.
     bus.call_method(Some(GOA), path, Some(GOA_ACCOUNT), "EnsureCredentials", &()).await?;
     let answer = bus.call_method(Some(GOA), path, Some(GOA_OAUTH2), "GetAccessToken", &()).await?;
-    let (token, _expires_in): (String, i32) = answer.body().deserialize()?;
-    Ok(token)
+    answer.body().deserialize()
 }
 
 // --- the program's own login ------------------------------------------------
@@ -336,7 +475,7 @@ pub fn logout() -> Result<(), String> {
 
 /// The calendars of the login before must not be shown under the next one.
 fn forget_calendars() {
-    for copy in [crate::google::STATE_FILE, crate::agenda::COPY_FILE] {
+    for copy in [crate::google::STATE_FILE, crate::agenda::COPY_FILE, PASS_FILE] {
         let _ = fs::remove_file(cache::runtime_dir().join(copy));
     }
 }
@@ -356,6 +495,17 @@ mod tests {
         assert_eq!(answer(""), None);
         let refused = answer("GET /?error=access_denied&state=s1 HTTP/1.1");
         assert_eq!(refused, Some(Err("Google answered: access_denied".into())));
+    }
+
+    #[test]
+    fn tokens_are_kept_while_they_are_good() {
+        let saved = json!({"accounts": 7, "until": 5000, "tokens": ["a", "b"]});
+        assert_eq!(kept(&saved, 7, 4000), Some(vec!["a".to_string(), "b".to_string()]));
+        assert_eq!(kept(&saved, 7, 5000), None, "run out");
+        assert_eq!(kept(&saved, 7, 1000), None, "the clock went back");
+        assert_eq!(kept(&saved, 8, 4000), None, "the accounts changed");
+        assert_eq!(kept(&json!({"helpers": [1]}), 7, 4000), None, "a run that was cut short");
+        assert_eq!(kept(&json!({}), 0, 0), None);
     }
 
     #[test]

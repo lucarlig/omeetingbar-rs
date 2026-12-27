@@ -15,7 +15,7 @@ Measured on one laptop (Apple M1 Pro, Arch Linux ARM) with one Google account an
 
 | | Original 1.5.0 | This version |
 |---|---|---|
-| Calendar services that stay running | about 85 MB | 0 MB with its own login, 20 to 30 MB with GNOME Online Accounts |
+| Calendar services that stay running | about 85 MB | 0 MB |
 | Peak of one calendar check | 76 MB | 4 MB, or 8 MB when it asks the network |
 | Private memory in that peak | 40 MB | 0.4 MB, or 2.7 MB |
 
@@ -52,7 +52,7 @@ remove it, run `./install.sh --uninstall` there, then
 
 ## Google login
 
-Either way you sign in with your default browser. The program can only read your calendars.
+Either way you sign in with your default browser. The program only reads your calendars.
 
 **Its own login.** Nothing keeps running. It needs an OAuth client of your own, once:
 
@@ -64,9 +64,12 @@ Either way you sign in with your default browser. The program can only read your
 3. Create an OAuth client of the type "Desktop app" and download its JSON file.
 4. Run `omeetingbar login --client FILE`. Later logins need only `omeetingbar login`.
 
-**GNOME Online Accounts.** No OAuth client needed. Install `gnome-online-accounts-gtk`, open it and
-add your Google account with the calendar switched on. It is used when there is no login of the
-program's own.
+**GNOME Online Accounts.** The simplest way: no OAuth client needed. Install `gnome-online-accounts-gtk`,
+open it and add your Google account with the calendar switched on. It is used when there is no login of
+the program's own.
+
+GNOME's helper takes some 25 MB and never ends by itself. So this program starts it only to renew its
+access, about once an hour, and ends it again a moment later. A helper that another app started is left alone.
 
 The bar shows every calendar of the account, also those that are not ticked in Google Calendar. Hide one
 with `calendars_exclude`.
@@ -139,6 +142,9 @@ program at `~/.config/omarchy/teams-meeting/teams-meeting-handoff`, it gets the 
   only and gone after a reboot.
 - The program's own login is in `~/.local/state/omeetingbar/google.json`, readable by you only but
   not encrypted. `omeetingbar logout` revokes and deletes it.
+- With GNOME Online Accounts, GNOME keeps the login. This program keeps only the access token it gets from
+  there, for up to an hour, in the same directory in memory. That token can do whatever you allowed
+  GNOME, not only read calendars.
 - Titles, links and feed addresses never appear in this program's error messages. A link is on a command
   line only while a meeting is being opened, and the browser launcher logs it then.
 - Requests go to Google and to your feeds, nowhere else.
