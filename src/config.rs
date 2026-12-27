@@ -139,6 +139,7 @@ fn parse(rule: &Rule, value: &Value) -> Option<(Value, Note)> {
             }
             // Math.round: a half goes up, below zero as well.
             let floor = number.floor();
+            #[expect(clippy::cast_possible_truncation, reason = "it ends at the limits, as wanted")]
             let whole = if number - floor >= 0.5 { floor + 1.0 } else { floor } as i64;
             let kept = whole.clamp(*low, *high);
             Some((json!(kept), if kept == whole { Note::Clean } else { Note::Clamped }))

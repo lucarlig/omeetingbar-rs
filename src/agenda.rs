@@ -96,15 +96,14 @@ fn to_answer(fetched: Result<Fetched, LoginError>, first: NaiveDate) -> Value {
 fn by_day(events: impl Iterator<Item = Event>, first: NaiveDate) -> (BTreeMap<String, Vec<Value>>, bool) {
     let mut entries = BTreeSet::new();
     for event in events {
-        let (begins, ends, time) = match (event.date, event.end_date) {
-            (Some(begins), Some(ends)) => (begins, ends.max(begins + Days::new(1)), String::new()),
-            _ => {
-                let begins = local_time(event.start).date();
-                // One that ends at midnight does not touch the next day.
-                let last = local_time((event.end - 1).max(event.start)).date();
-                let time = Local.timestamp_opt(event.start, 0).single().map(|time| time.to_rfc3339());
-                (begins, last + Days::new(1), time.unwrap_or_default())
-            }
+        let (begins, ends, time) = if let (Some(begins), Some(ends)) = (event.date, event.end_date) {
+            (begins, ends.max(begins + Days::new(1)), String::new())
+        } else {
+            let begins = local_time(event.start).date();
+            // One that ends at midnight does not touch the next day.
+            let last = local_time((event.end - 1).max(event.start)).date();
+            let time = Local.timestamp_opt(event.start, 0).single().map(|time| time.to_rfc3339());
+            (begins, last + Days::new(1), time.unwrap_or_default())
         };
         // The id makes one of a meeting that is in two calendars.
         entries.insert((begins, time, event.title, ends, event.id));

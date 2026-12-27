@@ -1,6 +1,7 @@
 //! One meeting in the cache, and what decides which meetings are in it.
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 
 use chrono::{Days, Duration, Local, NaiveDate, NaiveDateTime, NaiveTime, Offset, TimeZone};
 use serde::Serialize;
@@ -55,7 +56,11 @@ pub struct Details<'a> {
 /// The same for the same occurrence on every run, or the alert fires again.
 pub fn event_id(uid: &str, start: i64, title: &str) -> String {
     let key = if uid.is_empty() { format!("~{title}@{start}") } else { format!("{uid}@{start}") };
-    Sha1::digest(key.as_bytes()).iter().take(8).map(|byte| format!("{byte:02x}")).collect()
+    let digest = Sha1::digest(key.as_bytes());
+    digest.iter().take(8).fold(String::new(), |mut id, byte| {
+        let _ = write!(id, "{byte:02x}");
+        id
+    })
 }
 
 impl Event {

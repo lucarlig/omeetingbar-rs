@@ -473,7 +473,7 @@ mod tests {
     fn a_failed_account_drops_nothing_and_asks_for_the_login() {
         let mut state = State { ok_at: 50, calendars: vec![calendar("a", &["old"])], ..State::default() };
         let fetched = Fetched { lost_accounts: vec!["HTTP 401".into()], sign_in: true, ..Fetched::default() };
-        assert!(state.update(fetched, 60, &mut Vec::new()).is_empty());
+        assert_eq!(state.update(fetched, 60, &mut Vec::new()).len(), 0);
         assert_eq!((state.calendars.len(), state.ok_at, state.sign_in_at), (1, 50, 60));
         state.update(
             Fetched { calendars: vec![calendar("a", &[])], ..Fetched::default() },

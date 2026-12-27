@@ -33,7 +33,9 @@ pub fn run() -> ExitCode {
     };
     let replaces = u32::try_from(payload["replaces_id"].as_i64().unwrap_or(0)).unwrap_or(0);
     let popups = config::home().join(".local/state/omarchy/notifications");
-    if replaces > 0 && !is_on_screen(&popups, replaces, payload["sent_ms"].as_f64().unwrap_or(0.0) as i64) {
+    #[expect(clippy::cast_possible_truncation, reason = "whole milliseconds")]
+    let sent = payload["sent_ms"].as_f64().unwrap_or(0.0) as i64;
+    if replaces > 0 && !is_on_screen(&popups, replaces, sent) {
         println!("gone");
         return ExitCode::SUCCESS;
     }

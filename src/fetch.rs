@@ -165,7 +165,7 @@ pub fn installed_version() -> String {
     // bin/omeetingbar lies one folder below the manifest.
     let manifest =
         env::current_exe().ok().and_then(|exe| Some(exe.parent()?.parent()?.join("manifest.json")));
-    let manifest = manifest.map(|path| cache::load(&path)).unwrap_or_default();
+    let manifest = manifest.map_or(Value::Null, |path| cache::load(&path));
     manifest["version"].as_str().unwrap_or_default().trim().to_string()
 }
 
@@ -261,7 +261,7 @@ fn agenda(
                 // With meetings left it is a warning. Without any, "no meetings
                 // today" would be a lie.
                 if reading.events.is_empty() {
-                    error = reading.failure.clone();
+                    error.clone_from(&reading.failure);
                 } else {
                     warnings.push(reading.failure.clone());
                 }

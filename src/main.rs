@@ -1,4 +1,4 @@
-//! The program behind the OMeetingBar plugin, which runs its `fetch`, `notify`
+//! The program behind the `OMeetingBar` plugin, which runs its `fetch`, `notify`
 //! and `join` commands.
 
 mod agenda;

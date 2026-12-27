@@ -68,7 +68,7 @@ fn join_links() {
 fn texts_and_ids() {
     let (cases, guard) = recorded("short");
     for case in rows(&cases) {
-        let limit = case[1].as_u64().unwrap() as usize;
+        let limit = usize::try_from(case[1].as_u64().unwrap()).unwrap();
         assert_eq!(text::short(case[0].as_str().unwrap(), limit), case[2].as_str().unwrap());
     }
     drop(guard);
@@ -141,7 +141,7 @@ fn previous_order(events: &Value) -> Vec<Event> {
 fn the_cap_keeps_what_matters() {
     let (part, _guard) = recorded("cap");
     for case in rows(&part["cases"]) {
-        let limit = case["limit"].as_u64().unwrap() as usize;
+        let limit = usize::try_from(case["limit"].as_u64().unwrap()).unwrap();
         let now = part["now"].as_i64().unwrap();
         let (kept, capped) =
             cap(previous_order(&case["events"]), now, case["grace"].as_i64().unwrap(), limit);

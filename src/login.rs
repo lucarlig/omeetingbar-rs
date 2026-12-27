@@ -70,7 +70,7 @@ pub fn access(agent: &Agent, renew: bool) -> Result<Access, LoginError> {
     // The bar and the clock can ask at the same time: the second one waits here,
     // and then finds the tokens of the first.
     let _lock = cache::lock(&helper_file().with_extension("lock"));
-    zbus::block_on(goa_access(renew)).map_err(|error| match goa_error(error) {
+    zbus::block_on(goa_access(renew)).map_err(|error| match goa_error(&error) {
         LoginError::Failed(_) => LoginError::Failed(msg!("goaDown", GOA_DIALOG)),
         error => error,
     })
@@ -96,8 +96,8 @@ const LONGEST_SECONDS: i64 = 3600;
 
 type Interfaces = HashMap<String, HashMap<String, OwnedVariant>>;
 
-fn goa_error(error: zbus::Error) -> LoginError {
-    match &error {
+fn goa_error(error: &zbus::Error) -> LoginError {
+    match error {
         zbus::Error::MethodError(name, ..) if name.as_str().ends_with(".NotAuthorized") => LoginError::SignIn,
         zbus::Error::MethodError(name, ..) => {
             LoginError::Failed(name.as_str().rsplit('.').next().unwrap_or_default().to_string())
@@ -227,7 +227,7 @@ async fn goa_tokens(bus: &zbus::Connection) -> zbus::Result<Vec<Pass>> {
     paths.sort_by_key(|path| path.as_str());
     let mut tokens = Vec::new();
     for path in paths {
-        tokens.push(goa_token(bus, path).await.map_err(goa_error));
+        tokens.push(goa_token(bus, path).await.map_err(|error| goa_error(&error)));
     }
     Ok(tokens)
 }

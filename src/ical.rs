@@ -1,6 +1,7 @@
 //! Reads iCalendar text and expands its series into the meetings of a window.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::rc::Rc;
 
 use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, NaiveTime, TimeZone};
@@ -262,9 +263,9 @@ impl Time {
     }
 
     /// As a time in `zone`, unless it has one of its own.
-    fn within(mut self, zone: &Option<Zone>) -> Self {
+    fn within(mut self, zone: Option<&Zone>) -> Self {
         self.is_date = false;
-        self.zone = self.zone.or_else(|| zone.clone());
+        self.zone = self.zone.or_else(|| zone.cloned());
         self
     }
 
@@ -387,7 +388,7 @@ impl Rule {
                 "COUNT" if value.starts_with('-') => continue,
                 "COUNT" => rule.count = value.parse().unwrap_or(0),
                 "INTERVAL" => rule.interval = value.parse().unwrap_or(1).max(1),
-                "FREQ" => rule.frequency = value.clone(),
+                "FREQ" => rule.frequency.clone_from(&value),
                 "WKST" | "BYSETPOS" | "BYMONTH" | "BYMONTHDAY" | "BYYEARDAY" | "BYWEEKNO" | "BYDAY"
                 | "BYHOUR" | "BYMINUTE" | "BYSECOND" => {}
                 _ => continue,
@@ -395,7 +396,7 @@ impl Rule {
             if !rule.text.is_empty() {
                 rule.text.push(';');
             }
-            rule.text += &format!("{key}={value}");
+            let _ = write!(rule.text, "{key}={value}");
         }
         (!rule.frequency.is_empty()).then_some(rule)
     }
@@ -447,7 +448,9 @@ fn verdict(rule: &Rule, start: Option<i64>, window: (i64, i64)) -> Verdict {
     }
     let first = start.map_or(window.0, |start| start.max(window.0));
     let steps = |from: i64| (end - from).div_euclid(step) + 1;
-    if steps(first) > MAX_EVENTS as i64 || start.is_some_and(|start| steps(start) > MAX_WALK) {
+    if usize::try_from(steps(first)).is_ok_and(|steps| steps > MAX_EVENTS)
+        || start.is_some_and(|start| steps(start) > MAX_WALK)
+    {
         return Verdict::Runaway;
     }
     Verdict::Keep
@@ -486,7 +489,7 @@ impl<'c, 'a> Entry<'c, 'a> {
             (start, end)
         } else {
             let zone = start.zone.clone().or_else(|| end.zone.clone());
-            (start.within(&zone), end.within(&zone))
+            (start.within(zone.as_ref()), end.within(zone.as_ref()))
         };
         let (start, end) = if start.utc() > end.utc() { (end, start) } else { (start, end) };
 
@@ -494,7 +497,7 @@ impl<'c, 'a> Entry<'c, 'a> {
         let and_future = id.and_then(|id| id.param("RANGE")) == Some("THISANDFUTURE");
         let id = if id.is_some() { Some(time(component, "RECURRENCE-ID", zones)?) } else { None };
         let moved = match &id {
-            Some(id) if and_future => id.clone().within(&start.zone).until(&start),
+            Some(id) if and_future => id.clone().within(start.zone.as_ref()).until(&start),
             _ => Duration::zero(),
         };
         Some(Entry {
@@ -528,6 +531,7 @@ impl Occurrence<'_, '_> {
 
 /// The occurrences of one series, or None when it is malformed. `entries` share
 /// a UID: at most one is the series, the others replace single occurrences.
+#[expect(clippy::too_many_lines, reason = "one step after the other, on the same data")]
 fn expand<'c, 'a>(
     components: &[&'c Component<'a>],
     zones: &Zones,
@@ -544,10 +548,10 @@ fn expand<'c, 'a>(
         }
     }
     // The newest version of each changed occurrence, by every name it goes by.
-    let mut changed: HashMap<NaiveDateTime, usize> = HashMap::new();
+    let mut latest: HashMap<NaiveDateTime, usize> = HashMap::new();
     for (index, change) in changes.iter().enumerate() {
         for id in &change.replaces {
-            let newest = changed.entry(*id).or_insert(index);
+            let newest = latest.entry(*id).or_insert(index);
             if change.sequence > changes[*newest].sequence {
                 *newest = index;
             }
@@ -564,7 +568,7 @@ fn expand<'c, 'a>(
         let all_days = series.start.is_date && listed().all(|time| time.is_date);
         let zone =
             [&series.start, &series.end].into_iter().chain(listed()).find_map(|time| time.zone.clone());
-        let start = series.start.clone().within(&zone);
+        let start = series.start.clone().within(zone.as_ref());
         let skipped_days: HashSet<NaiveDate> =
             exceptions.iter().filter(|(time, _)| time.is_date).map(|(time, _)| time.wall.date()).collect();
         skipped.extend(exceptions.iter().flat_map(|(time, _)| time.ids()));
@@ -587,7 +591,7 @@ fn expand<'c, 'a>(
         let (low, high) = (span.0 - reach, span.1 + reach);
 
         let mut walls: Vec<NaiveDateTime> =
-            extra.into_iter().map(|(time, _)| in_zone(time, &zone).wall).collect();
+            extra.into_iter().map(|(time, _)| in_zone(time, zone.as_ref()).wall).collect();
         let mut last_until = None;
         for property in series.component.all("RRULE") {
             let rule = Rule::parse(property.value)?;
@@ -615,7 +619,7 @@ fn expand<'c, 'a>(
             {
                 continue;
             }
-            let occurrence = if let Some(&index) = ids.iter().rev().find_map(|id| changed.get(id)) {
+            let occurrence = if let Some(&index) = ids.iter().rev().find_map(|id| latest.get(id)) {
                 if !used.insert(index) {
                     continue;
                 }
@@ -636,7 +640,7 @@ fn expand<'c, 'a>(
             }
         }
     }
-    let current: HashSet<usize> = changed.values().copied().collect();
+    let current: HashSet<usize> = latest.values().copied().collect();
     for (index, change) in changes.iter().enumerate() {
         let is_skipped = change.replaces.iter().any(|id| skipped.contains(id));
         if current.contains(&index) && !used.contains(&index) && !is_skipped {
@@ -650,9 +654,9 @@ fn expand<'c, 'a>(
 }
 
 /// Into the series' own time zone, where its rules are computed.
-fn in_zone(time: Time, zone: &Option<Zone>) -> Time {
+fn in_zone(time: Time, zone: Option<&Zone>) -> Time {
     match (&time.zone, zone) {
-        (Some(from), Some(to)) if from != to => Time::new(to.to_wall(time.utc()), zone.clone()),
+        (Some(from), Some(to)) if from != to => Time::new(to.to_wall(time.utc()), zone.cloned()),
         _ => time.within(zone),
     }
 }
