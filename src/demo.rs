@@ -1,12 +1,12 @@
 //! Made-up meetings for trying the plugin without a calendar.
 
-use chrono::{Days, Duration, NaiveTime};
+use jiff::ToSpan;
 
 use crate::event::{Details, Event, local_epoch, local_time, midnight};
 use crate::lang::message;
 
 /// Days from today, start, minutes, title, link, location.
-type Row = (u64, (u32, u32), i64, &'static str, &'static str, &'static str);
+type Row = (i64, (i8, i8), i64, &'static str, &'static str, &'static str);
 
 const SCHEDULE: [Row; 7] = [
     (0, (9, 30), 15, "demoStandup", "Join: https://meet.google.com/aaa-bbbb-ccc", ""),
@@ -22,10 +22,11 @@ const ALL_DAY: i64 = 0;
 pub fn events(now: i64) -> Vec<Event> {
     let today = local_time(now).date();
     let event = |(days, (hour, minute), minutes, title, link, location): Row| {
-        let day = today + Days::new(days);
-        let start = day.and_time(NaiveTime::MIN) + Duration::minutes(i64::from(hour * 60 + minute));
+        let day = today.saturating_add(days.days());
+        let start = day.at(hour, minute, 0, 0);
         let start = local_epoch(start);
-        let end = if minutes == ALL_DAY { midnight(day + Days::new(1)) } else { start + minutes * 60 };
+        let end =
+            if minutes == ALL_DAY { midnight(day.saturating_add(1.day())) } else { start + minutes * 60 };
         let location = if location.is_empty() { String::new() } else { message(location, &[]) };
         let details = Details {
             // From the key, not the title: the id must survive a new language.

@@ -71,8 +71,17 @@ BarWidget {
   property var events: []
 
   readonly property bool runtimeMissing: cacheDir === ""
-  readonly property bool pending: !runtimeMissing && cacheState === "unknown"
-  readonly property bool degraded: runtimeMissing || (!pending && cacheState !== "ok")
+  readonly property bool pending: !runtimeMissing && !programMissing && cacheState === "unknown"
+  readonly property bool degraded: runtimeMissing || programMissing || (!pending && cacheState !== "ok")
+
+  // ---- The program. A new plugin comes without it and an updated one with the
+  //      old one, so the popup has a button that downloads the right version.
+  property string pluginVersion: ""
+  // null until the file has been looked for.
+  property var programVersion: null
+  readonly property bool programMissing: programVersion === ""
+  readonly property bool programOutdated: !!programVersion && pluginVersion !== "" && programVersion !== pluginVersion
+  property bool settingUp: false
   readonly property bool hasWarning: !pending && cacheWarning !== ""
 
   readonly property real nowSec: Math.floor(wallClock.date.getTime() / 1000)
@@ -139,7 +148,8 @@ BarWidget {
   readonly property string warnMark: hasWarning ? " " + warnGlyph : ""
 
   readonly property string labelText: {
-    if (vertical) return hasWarning ? warnGlyph : glyph
+    if (vertical) return hasWarning || programMissing ? warnGlyph : glyph
+    if (programMissing) return glyph + " " + Strings.t(root.lang, settingUp ? "settingUp" : "setUp")
     if (!hasEvent) return glyph + " —" + warnMark
     return glyph + " " + timeLabel(nextEvent) + " " + isolate(truncate(nextEvent.title, maxTitleChars))
       + " · " + shortCountdown(nextEvent.start) + warnMark
@@ -155,6 +165,8 @@ BarWidget {
   readonly property string tooltipText: {
     if (runtimeMissing)
       return Strings.t(root.lang, "runtimeMissing")
+    if (programMissing)
+      return Strings.t(root.lang, "programMissing")
     if (pending) return ""
 
     var lines = []
@@ -293,6 +305,9 @@ BarWidget {
     pushBinding(target, "cacheOutdated", function() { return root.cacheOutdated })
     pushBinding(target, "degraded", function() { return root.degraded })
     pushBinding(target, "pending", function() { return root.pending })
+    pushBinding(target, "programMissing", function() { return root.programMissing })
+    pushBinding(target, "programOutdated", function() { return root.programOutdated })
+    pushBinding(target, "settingUp", function() { return root.settingUp })
     pushBinding(target, "lang", function() { return root.lang })
   }
 
@@ -604,6 +619,50 @@ BarWidget {
     Quickshell.execDetached([root.programPath, "join", "--url", target])
   }
 
+  function setUp() {
+    root.settingUp = true
+    setUpProcess.running = true
+  }
+
+  // What goes wrong is a notification from the script. It has a session of its
+  // own, to finish even when its new files make the shell reload this plugin.
+  Process {
+    id: setUpProcess
+    command: ["setsid", "--wait", String(Qt.resolvedUrl("install.sh")).replace(/^file:\/\//, ""), "--program"]
+    onExited: function(exitCode) {
+      root.settingUp = false
+      programVersionFile.reload()
+      if (exitCode === 0) root.requestRefresh()
+    }
+  }
+
+  Timer {
+    interval: 5000
+    repeat: true
+    running: root.programMissing
+    onTriggered: programVersionFile.reload()
+  }
+
+  FileView {
+    path: String(Qt.resolvedUrl("manifest.json")).replace(/^file:\/\//, "")
+    watchChanges: true
+    printErrors: false
+    onLoaded: {
+      try { root.pluginVersion = String(JSON.parse(text()).version || "") } catch (error) {}
+    }
+    onFileChanged: reload()
+  }
+
+  FileView {
+    id: programVersionFile
+    path: String(Qt.resolvedUrl("bin/version")).replace(/^file:\/\//, "")
+    watchChanges: true
+    printErrors: false
+    onLoaded: root.programVersion = text().trim().slice(0, 20)
+    onLoadFailed: root.programVersion = ""
+    onFileChanged: reload()
+  }
+
   function requestRefresh() {
     Quickshell.execDetached(["omarchy-shell", "omeetingbar", "refresh"])
   }
@@ -641,7 +700,7 @@ BarWidget {
   Timer {
     interval: 5000
     repeat: true
-    running: !root.runtimeMissing && root.cacheState !== "ok" && root.cacheState !== "error"
+    running: !root.runtimeMissing && !root.programMissing && root.cacheState !== "ok" && root.cacheState !== "error"
     onTriggered: cacheFile.reload()
   }
 
@@ -762,6 +821,11 @@ BarWidget {
   IpcHandler {
     target: "omeetingbar-agenda"
 
+    function setUp(): string {
+      root.setUp()
+      return "ok"
+    }
+
     function open(): string {
       return root.routeToFocused("open") ? "ok" : "unavailable"
     }
@@ -794,7 +858,7 @@ BarWidget {
     activeColor: root.runningNow
       ? root.runningColor
       : (root.urgent ? root.upcomingColor : Util.alpha(root.upcomingColor, 0.75))
-    dimmed: root.degraded || !root.hasEvent
+    dimmed: !root.programMissing && (root.degraded || !root.hasEvent)
     fontSize: root.vertical ? Style.bar.iconFont : Style.font.body
     fixedHeight: root.vertical ? Style.bar.iconSlot : -1
     horizontalMargin: 8.75

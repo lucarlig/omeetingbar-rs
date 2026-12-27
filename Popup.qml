@@ -45,6 +45,9 @@ Item {
   property string runningColor: "#FF9500"
   property string upcomingColor: "#00BEFF"
   property string cacheState: "ok"
+  property bool programMissing: false
+  property bool programOutdated: false
+  property bool settingUp: false
   property string cacheError: ""
   property string cacheWarning: ""
   property bool cacheStale: false
@@ -127,6 +130,7 @@ Item {
   readonly property string glyphCalendar: "󰃭"                 // md-calendar U+F00ED
   readonly property string glyphAlert: "󰀦"                    // md-alert U+F0026
   readonly property string glyphChevron: "󰅂"                  // md-chevron_right U+F0142
+  readonly property string glyphDownload: "󰇚"                 // md-download U+F01DA
   readonly property string glyphRefresh: "󰑐"                  // md-refresh U+F0450
   readonly property string glyphCalendarPlus: "󰃳"             // md-calendar_plus U+F00F3
   readonly property string glyphOpenExternal: "󰏌"             // md-open_in_new U+F03CC
@@ -417,6 +421,11 @@ Item {
   //      never explain the same cache differently.
   readonly property var noticeLines: {
     var lines = []
+    if (root.programMissing) {
+      lines.push(Strings.t(root.lang, "programMissing"))
+      return lines
+    }
+    if (root.programOutdated) lines.push(Strings.t(root.lang, "programOutdated"))
     if (root.pending) {
       lines.push(Strings.t(root.lang, "reading"))
       return lines
@@ -574,7 +583,14 @@ Item {
   readonly property string eventEditUrl: "https://calendar.google.com/calendar/u/0/r/eventedit"
   readonly property string calendarUrl: "https://calendar.google.com/"
 
-  readonly property var footerActions: [
+  readonly property var footerActions: (root.programMissing || root.programOutdated ? [
+    {
+      key: "setUp",
+      label: Strings.t(root.lang, root.settingUp ? "settingUp" : root.programMissing ? "setUp" : "updateProgram"),
+      icon: root.glyphDownload,
+      enabled: !root.settingUp
+    }
+  ] : []).concat(root.programMissing ? [] : [
     {
       key: "join",
       label: root.joinUrl === "" ? Strings.t(root.lang, "noJoinLink")
@@ -587,12 +603,13 @@ Item {
     { key: "create", label: Strings.t(root.lang, "createEvent"), icon: root.glyphCalendarPlus, enabled: true },
     { key: "refresh", label: Strings.t(root.lang, "refreshNow"), icon: root.glyphRefresh, enabled: true },
     { key: "calendar", label: Strings.t(root.lang, "openCalendar"), icon: root.glyphOpenExternal, enabled: true }
-  ]
+  ])
 
   function footerActivate(index) {
     var action = root.footerActions[index]
     if (!action || action.enabled !== true) return
-    if (action.key === "join") joinEvent(root.nextEvent)
+    if (action.key === "setUp") root.hostWidget.setUp()
+    else if (action.key === "join") joinEvent(root.nextEvent)
     else if (action.key === "create") openExternal(root.eventEditUrl)
     else if (action.key === "refresh") requestRefresh()
     else if (action.key === "calendar") openExternal(root.calendarUrl)

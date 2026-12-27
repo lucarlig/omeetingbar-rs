@@ -8,12 +8,13 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, NaiveDate};
+use jiff::Timestamp;
+use jiff::civil::Date;
 use serde_json::{Value, json};
 use ureq::Agent;
 
 use crate::config::Config;
-use crate::event::{Details, Event, Reading, SourceError, midnight, previous_events, uid_key};
+use crate::event::{Details, Event, Reading, SourceError, midnight, previous_events, timestamp, uid_key};
 use crate::http::{self, Failure};
 use crate::login::{self, LoginError};
 use crate::text::{human_delta, name_key};
@@ -168,9 +169,7 @@ fn read_calendar(
     if timeout < Duration::from_secs(1) {
         return Err(Failure::Timeout);
     }
-    let time = |epoch: i64| {
-        DateTime::from_timestamp(epoch, 0).unwrap_or_default().format("%Y-%m-%dT%H:%M:%SZ").to_string()
-    };
+    let time = |epoch: i64| timestamp(epoch).to_string();
     let query = [
         ("singleEvents", "true"),
         ("orderBy", "startTime"),
@@ -192,9 +191,9 @@ fn to_event(item: &Value, calendar: &str, uid: &str) -> Option<Event> {
     let text = |key: &str| item[key].as_str().unwrap_or_default();
     let time = |key: &str| {
         let value = &item[key];
-        let day = value["date"].as_str().and_then(|day| day.parse::<NaiveDate>().ok());
-        let moment = || DateTime::parse_from_rfc3339(value["dateTime"].as_str()?).ok();
-        day.map(midnight).or_else(|| moment().map(|moment| moment.timestamp()))
+        let day = value["date"].as_str().and_then(|day| day.parse::<Date>().ok());
+        let moment = || value["dateTime"].as_str()?.parse::<Timestamp>().ok();
+        day.map(midnight).or_else(|| moment().map(Timestamp::as_second))
     };
     let start = time("start")?;
     let entries = item["conferenceData"]["entryPoints"].as_array();

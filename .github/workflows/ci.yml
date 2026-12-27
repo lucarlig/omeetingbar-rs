@@ -38,9 +38,9 @@ jobs:
       - name: Omarchy accepts the plugin
         run: curl -fsSL https://raw.githubusercontent.com/omacom/omarchy/412fc7bde0ceb31c653a0ff8d01a7809d470c41a/bin/omarchy-plugin-validate | bash -s -- .
       - name: QML syntax
-        run: |
-          sudo apt-get update -qq && sudo apt-get install -qq --no-install-recommends qt6-declarative-dev-tools > /dev/null
-          for file in *.qml; do /usr/lib/qt6/bin/qmlformat "$file" > /dev/null; done
+        run: for file in *.qml; do pipx run --spec PySide6_Essentials==6.12.1 pyside6-qmlformat "$file" > /dev/null; done
+      - name: The bar knows its version
+        run: grep -q "codeVersion. \"$(jq -r .version manifest.json)\"" Service.qml
       - name: The tag is the version
         if: github.ref_type == 'tag'
         run: test "$GITHUB_REF_NAME" = "v$(jq -r .version manifest.json)"
@@ -66,7 +66,8 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
         env: { LC_ALL: C.UTF-8, TZ: Europe/Berlin }
-      - run: ./build.sh "dist/omeetingbar-${{ matrix.arch }}"
+      - run: cargo build --release --locked
+      - run: install -D target/release/omeetingbar "dist/omeetingbar-${{ matrix.arch }}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.arch }}

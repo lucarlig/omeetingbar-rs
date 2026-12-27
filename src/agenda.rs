@@ -7,17 +7,19 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::process::ExitCode;
 
-use chrono::{Days, Local, NaiveDate, TimeZone};
+use jiff::ToSpan;
+use jiff::civil::Date;
+use jiff::tz::TimeZone;
 use serde_json::{Value, json};
 
 use crate::cache;
-use crate::event::{Event, local_time, midnight};
+use crate::event::{Event, local_time, midnight, timestamp};
 use crate::google::{self, Fetched};
 use crate::login::LoginError;
 
 pub const COPY_FILE: &str = "agenda.json";
 
-const DAYS: u64 = 42;
+const DAYS: i64 = 42;
 /// How long an answer is given again without asking Google.
 const FRESH_SECONDS: i64 = 300;
 const MAX_COPIES: usize = 6;
@@ -30,7 +32,7 @@ const MAX_BYTES: usize = 256 * 1024;
 const MAX_FILE: u64 = (2 * MAX_COPIES * MAX_BYTES) as u64;
 
 pub fn run(args: &[String], now: i64) -> ExitCode {
-    let first = args.first().and_then(|date| date.parse::<NaiveDate>().ok());
+    let first = args.first().and_then(|date| date.parse::<Date>().ok());
     let force = args.get(1).is_some_and(|flag| flag == "--refresh");
     let (Some(first), true) = (first, args.len() == 1 + usize::from(force)) else {
         eprintln!("Usage: omeetingbar agenda YYYY-MM-DD [--refresh]");
@@ -44,7 +46,7 @@ pub fn run(args: &[String], now: i64) -> ExitCode {
     let answer = if is_fresh && !force {
         copy["answer"].clone()
     } else {
-        let window = (midnight(first), midnight(first + Days::new(DAYS)));
+        let window = (midnight(first), midnight(first.saturating_add(DAYS.days())));
         let answer = to_answer(google::fetch(&BTreeSet::new(), window), first);
         if answer["status"] != "unavailable" {
             keep(&mut copies, first, now, &answer);
@@ -63,7 +65,7 @@ pub fn run(args: &[String], now: i64) -> ExitCode {
 }
 
 /// Puts an answer into the copies, which hold the months asked for last.
-fn keep(copies: &mut Value, first: NaiveDate, now: i64, answer: &Value) {
+fn keep(copies: &mut Value, first: Date, now: i64, answer: &Value) {
     copies[first.to_string()] = json!({"read_at": now, "answer": answer});
     let Some(copies) = copies.as_object_mut() else { return };
     while copies.len() > MAX_COPIES {
@@ -73,7 +75,7 @@ fn keep(copies: &mut Value, first: NaiveDate, now: i64, answer: &Value) {
     }
 }
 
-fn to_answer(fetched: Result<Fetched, LoginError>, first: NaiveDate) -> Value {
+fn to_answer(fetched: Result<Fetched, LoginError>, first: Date) -> Value {
     let fetched = match fetched {
         Ok(fetched) => fetched,
         Err(LoginError::NoAccount) => return json!({"status": "disconnected", "days": {}}),
@@ -93,17 +95,18 @@ fn to_answer(fetched: Result<Fetched, LoginError>, first: NaiveDate) -> Value {
 
 /// Every day a meeting touches; its time stands on the first one only. The second
 /// value is false when there were too many and some are left out.
-fn by_day(events: impl Iterator<Item = Event>, first: NaiveDate) -> (BTreeMap<String, Vec<Value>>, bool) {
+fn by_day(events: impl Iterator<Item = Event>, first: Date) -> (BTreeMap<String, Vec<Value>>, bool) {
     let mut entries = BTreeSet::new();
     for event in events {
         let (begins, ends, time) = if let (Some(begins), Some(ends)) = (event.date, event.end_date) {
-            (begins, ends.max(begins + Days::new(1)), String::new())
+            (begins, ends.max(begins.saturating_add(1.day())), String::new())
         } else {
             let begins = local_time(event.start).date();
             // One that ends at midnight does not touch the next day.
             let last = local_time((event.end - 1).max(event.start)).date();
-            let time = Local.timestamp_opt(event.start, 0).single().map(|time| time.to_rfc3339());
-            (begins, last + Days::new(1), time.unwrap_or_default())
+            let start = timestamp(event.start);
+            let time = start.display_with_offset(TimeZone::system().to_offset(start)).to_string();
+            (begins, last.saturating_add(1.day()), time)
         };
         // The id makes one of a meeting that is in two calendars.
         entries.insert((begins, time, event.title, ends, event.id));
@@ -111,8 +114,8 @@ fn by_day(events: impl Iterator<Item = Event>, first: NaiveDate) -> (BTreeMap<St
     let mut days: BTreeMap<String, Vec<Value>> = BTreeMap::new();
     let (mut bytes, mut has_all) = (0, true);
     for (begins, time, title, ends, _) in entries {
-        let shown = first.max(begins)..ends.min(first + Days::new(DAYS));
-        for day in shown.start.iter_days().take_while(|day| *day < shown.end) {
+        let shown = first.max(begins)..ends.min(first.saturating_add(DAYS.days()));
+        for day in shown.start.series(1.day()).take_while(|day| *day < shown.end) {
             let entry = json!({
                 "title": title,
                 "time": if day == begins { time.as_str() } else { "" },
@@ -227,7 +230,7 @@ mod tests {
         // As many of these as can be kept still fit into what is read again.
         let mut copies = json!({});
         for month in 1..=12 {
-            keep(&mut copies, NaiveDate::from_ymd_opt(2026, month, 1).unwrap(), i64::from(month), &answer);
+            keep(&mut copies, jiff::civil::date(2026, month, 1), i64::from(month), &answer);
         }
         assert!((copies.to_string().len() as u64) < MAX_FILE);
     }
@@ -236,12 +239,7 @@ mod tests {
     fn the_months_seen_last_are_kept() {
         let mut copies = json!({});
         for (now, month) in [(10, 1), (20, 2), (30, 3), (40, 4), (50, 5), (60, 6), (70, 1), (80, 7)] {
-            keep(
-                &mut copies,
-                NaiveDate::from_ymd_opt(2026, month, 1).unwrap(),
-                now,
-                &json!({"month": month}),
-            );
+            keep(&mut copies, jiff::civil::date(2026, month, 1), now, &json!({"month": month}));
         }
         let kept: Vec<&String> = copies.as_object().unwrap().keys().collect();
         assert_eq!(kept.len(), MAX_COPIES);

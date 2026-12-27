@@ -5,7 +5,7 @@ use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
-use chrono::Local;
+use jiff::ZonedDateTime;
 use serde_json::{Map, Value};
 
 use crate::config::Config;
@@ -27,7 +27,11 @@ pub fn report(options: &Options, config: &Config, cache: &Value, now: i64) -> St
         msg!("diagTitle"),
         String::new(),
         msg!("diagEnv"),
-        msg!("diagTime", Local::now().format("%Y-%m-%d %H:%M:%S"), Local::now().format("%:z")),
+        msg!(
+            "diagTime",
+            ZonedDateTime::now().strftime("%Y-%m-%d %H:%M:%S"),
+            ZonedDateTime::now().strftime("%:z")
+        ),
         msg!("diagVersion", fetch::installed_version(), service),
         String::new(),
         msg!("diagConfig"),

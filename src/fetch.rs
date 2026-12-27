@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::thread;
 
-use chrono::Days;
+use jiff::ToSpan;
 use serde_json::{Value, json};
 
 use crate::config::{self, Config};
@@ -228,7 +228,7 @@ fn write_run(options: &Options, config: &Config, cache: &Value, now: i64) -> Res
 /// less and less often.
 fn next_check(config: &Config, now: i64, due: Option<i64>, failures: i64) -> i64 {
     // The agenda shows other days from midnight on.
-    let midnight = event::midnight(event::local_time(now).date() + Days::new(1));
+    let midnight = event::midnight(event::local_time(now).date().saturating_add(1.day()));
     let retry = (failures > 0)
         .then(|| now + (config.int("fetch_interval_seconds") << (failures - 1).min(4)).min(LONGEST_PAUSE));
     let next = due.into_iter().chain(retry).fold(midnight.min(now + LONGEST_PAUSE), i64::min);

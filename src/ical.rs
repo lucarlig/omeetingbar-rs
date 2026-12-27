@@ -1,13 +1,14 @@
 //! Reads iCalendar text and expands its series into the meetings of a window.
 
 use std::collections::{HashMap, HashSet};
-use std::fmt::Write as _;
 use std::rc::Rc;
 
-use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, NaiveTime, TimeZone};
-use rrule::{RRule, RRuleSet, Unvalidated};
+use crate::repeat::{Every, Rule};
+use jiff::SignedDuration;
+use jiff::civil::{Date, DateTime, Time as Clock};
+use jiff::tz::TimeZone;
 
-use crate::event::{MAX_EVENTS, local_epoch, wall_to_utc};
+use crate::event::{MAX_EVENTS, epoch, local_epoch, timestamp, wall_to_utc};
 use crate::windows_zones::WINDOWS_ZONES;
 
 // --- content lines ----------------------------------------------------------
@@ -129,16 +130,16 @@ impl<'a> Component<'a> {
 
 #[derive(Clone)]
 enum Zone {
-    Known(chrono_tz::Tz),
+    Known(TimeZone),
     /// A zone that only the feed describes.
     Custom(Rc<Vec<Change>>),
 }
 
 /// A clock change: when it happens, on the wall and in UTC, and the offset after.
 struct Change {
-    wall: NaiveDateTime,
-    utc: NaiveDateTime,
-    offset: Duration,
+    wall: DateTime,
+    utc: DateTime,
+    offset: SignedDuration,
 }
 
 impl PartialEq for Zone {
@@ -151,20 +152,21 @@ impl PartialEq for Zone {
     }
 }
 
-const UTC: Zone = Zone::Known(chrono_tz::UTC);
+const DAY: SignedDuration = SignedDuration::from_hours(24);
+const UTC: Zone = Zone::Known(TimeZone::UTC);
 
 impl Zone {
-    fn to_utc(&self, wall: NaiveDateTime) -> NaiveDateTime {
+    fn to_utc(&self, wall: DateTime) -> DateTime {
         match self {
             Zone::Known(zone) => wall_to_utc(zone, wall),
-            Zone::Custom(changes) => wall - offset_at(changes, |change| change.wall <= wall),
+            Zone::Custom(changes) => wall.saturating_sub(offset_at(changes, |change| change.wall <= wall)),
         }
     }
 
-    fn to_wall(&self, utc: NaiveDateTime) -> NaiveDateTime {
+    fn to_wall(&self, utc: DateTime) -> DateTime {
         match self {
-            Zone::Known(zone) => zone.from_utc_datetime(&utc).naive_local(),
-            Zone::Custom(changes) => utc + offset_at(changes, |change| change.utc <= utc),
+            Zone::Known(zone) => zone.to_datetime(timestamp(epoch(utc))),
+            Zone::Custom(changes) => utc.saturating_add(offset_at(changes, |change| change.utc <= utc)),
         }
     }
 
@@ -172,27 +174,28 @@ impl Zone {
     /// as "/freeassociation.sourceforge.net/Europe/Berlin".
     fn known(name: &str) -> Option<Self> {
         let name = name.trim_matches('/');
-        if let Ok(zone) = name.parse() {
-            return Some(Zone::Known(zone));
+        let find = |name: &str| TimeZone::get(name).ok().map(Zone::Known);
+        if let Some(zone) = find(name) {
+            return Some(zone);
         }
         if let Some((_, iana)) = WINDOWS_ZONES.iter().find(|(windows, _)| *windows == name) {
-            return iana.parse().ok().map(Zone::Known);
+            return find(iana);
         }
-        name.match_indices('/').find_map(|(at, _)| name[at + 1..].parse().ok()).map(Zone::Known)
+        name.match_indices('/').find_map(|(at, _)| find(&name[at + 1..]))
     }
 }
 
-fn offset_at(changes: &[Change], passed: impl Fn(&Change) -> bool) -> Duration {
+fn offset_at(changes: &[Change], passed: impl Fn(&Change) -> bool) -> SignedDuration {
     let last = changes.iter().rev().find(|change| passed(change));
-    last.or(changes.first()).map_or(Duration::zero(), |change| change.offset)
+    last.or(changes.first()).map_or(SignedDuration::ZERO, |change| change.offset)
 }
 
 /// "+0130" or "-053045".
-fn parse_offset(text: &str) -> Option<Duration> {
+fn parse_offset(text: &str) -> Option<SignedDuration> {
     let digits = text.get(1..)?;
     let part = |at: usize| digits.get(at..at + 2).unwrap_or("0").parse::<i64>().ok();
     let seconds = part(0)? * 3600 + part(2)? * 60 + part(4)?;
-    Some(Duration::seconds(if text.starts_with('-') { -seconds } else { seconds }))
+    Some(SignedDuration::from_secs(if text.starts_with('-') { -seconds } else { seconds }))
 }
 
 struct Zones<'a> {
@@ -200,7 +203,7 @@ struct Zones<'a> {
 }
 
 impl<'a> Zones<'a> {
-    fn read(calendars: &Component<'a>, until: NaiveDateTime) -> Self {
+    fn read(calendars: &Component<'a>, until: DateTime) -> Self {
         let mut named = HashMap::new();
         for zone in calendars.children("VCALENDAR").flat_map(|calendar| calendar.children("VTIMEZONE")) {
             let name = zone.raw("TZID");
@@ -216,7 +219,7 @@ impl<'a> Zones<'a> {
     }
 }
 
-fn custom_zone(zone: &Component, until: NaiveDateTime) -> Option<Zone> {
+fn custom_zone(zone: &Component, until: DateTime) -> Option<Zone> {
     let mut changes = Vec::new();
     for observance in &zone.children {
         let offset = parse_offset(observance.raw("TZOFFSETTO"))?;
@@ -224,12 +227,16 @@ fn custom_zone(zone: &Component, until: NaiveDateTime) -> Option<Zone> {
         let (first, _) = parse_wall(observance.raw("DTSTART"))?;
         let mut walls = vec![first];
         if let Some(rule) = observance.all("RRULE").next().and_then(|rule| Rule::parse(rule.value)) {
-            let end = rule.until.map_or(until, |(end, _)| (end + before).min(until));
-            walls.extend(rule.expand(first, first, end)?);
+            let end = rule.until.map_or(until, |end| end.saturating_add(before).min(until));
+            walls.extend(rule.expand(first, first, end));
         }
         let zoneless = Zones { named: HashMap::new() };
         walls.extend(times(observance, "RDATE", &zoneless)?.into_iter().map(|(time, _)| time.wall));
-        changes.extend(walls.into_iter().map(|wall| Change { wall, utc: wall - before, offset }));
+        changes.extend(walls.into_iter().map(|wall| Change {
+            wall,
+            utc: wall.saturating_sub(before),
+            offset,
+        }));
     }
     changes.sort_by_key(|change| change.wall);
     (!changes.is_empty()).then(|| Zone::Custom(Rc::new(changes)))
@@ -239,25 +246,25 @@ fn custom_zone(zone: &Component, until: NaiveDateTime) -> Option<Zone> {
 
 #[derive(Clone, PartialEq)]
 pub struct Time {
-    wall: NaiveDateTime,
+    wall: DateTime,
     /// None floats: the time on the clock wherever the user is.
     zone: Option<Zone>,
     pub is_date: bool,
 }
 
 impl Time {
-    fn new(wall: NaiveDateTime, zone: Option<Zone>) -> Self {
+    fn new(wall: DateTime, zone: Option<Zone>) -> Self {
         Time { wall, zone, is_date: false }
     }
 
     /// Floating times count as UTC here, for comparisons only.
-    fn utc(&self) -> NaiveDateTime {
+    fn utc(&self) -> DateTime {
         self.zone.as_ref().map_or(self.wall, |zone| zone.to_utc(self.wall))
     }
 
     pub fn epoch(&self) -> i64 {
         match self.zone {
-            Some(_) => self.utc().and_utc().timestamp(),
+            Some(_) => epoch(self.utc()),
             None => local_epoch(self.wall),
         }
     }
@@ -269,31 +276,35 @@ impl Time {
         self
     }
 
-    fn until(&self, end: &Time) -> Duration {
-        if self.zone == end.zone { end.wall - self.wall } else { end.utc() - self.utc() }
+    fn until(&self, end: &Time) -> SignedDuration {
+        if self.zone == end.zone {
+            end.wall.duration_since(self.wall)
+        } else {
+            end.utc().duration_since(self.utc())
+        }
     }
 
     /// The ways a RECURRENCE-ID or EXDATE can name this time.
-    fn ids(&self) -> Vec<NaiveDateTime> {
+    fn ids(&self) -> Vec<DateTime> {
         if self.zone.is_some() { vec![self.utc(), self.wall] } else { vec![self.wall] }
     }
 }
 
 /// "20261227", "20261227T093000" or the latter with a Z. The flag says whether
 /// it is in UTC; a plain date reads as its midnight.
-fn parse_wall(text: &str) -> Option<(NaiveDateTime, bool)> {
+pub fn parse_wall(text: &str) -> Option<(DateTime, bool)> {
     let text = text.trim();
     let (text, utc) = text.strip_suffix('Z').map_or((text, false), |text| (text, true));
     let wall = if text.len() == 8 {
-        NaiveDate::parse_from_str(text, "%Y%m%d").ok()?.and_time(NaiveTime::MIN)
+        Date::strptime("%Y%m%d", text).ok()?.to_datetime(Clock::midnight())
     } else {
-        NaiveDateTime::parse_from_str(text, "%Y%m%dT%H%M%S").ok()?
+        DateTime::strptime("%Y%m%dT%H%M%S", text).ok()?
     };
     Some((wall, utc))
 }
 
 /// "P1DT2H30M", "-PT15M" or "P2W".
-fn parse_duration(text: &str) -> Option<Duration> {
+fn parse_duration(text: &str) -> Option<SignedDuration> {
     let text = text.trim();
     let (negative, text) = text.strip_prefix('-').map_or((false, text), |text| (true, text));
     let mut seconds = 0i64;
@@ -315,7 +326,7 @@ fn parse_duration(text: &str) -> Option<Duration> {
         seconds = seconds.checked_add(number.parse::<i64>().ok()?.checked_mul(unit)?)?;
         number.clear();
     }
-    Duration::try_seconds(if negative { -seconds } else { seconds })
+    Some(SignedDuration::from_secs(if negative { -seconds } else { seconds }))
 }
 
 fn parse_time(text: &str, zone: Option<Zone>) -> Option<Time> {
@@ -336,7 +347,7 @@ fn parse_time(text: &str, zone: Option<Zone>) -> Option<Time> {
 
 /// Every time of a property that can hold a list. RDATE can hold periods, whose
 /// length comes along.
-fn times(component: &Component, name: &str, zones: &Zones) -> Option<Vec<(Time, Option<Duration>)>> {
+fn times(component: &Component, name: &str, zones: &Zones) -> Option<Vec<(Time, Option<SignedDuration>)>> {
     let mut found = Vec::new();
     for property in component.all(name) {
         let zone = property.param("TZID").and_then(|name| zones.find(name));
@@ -360,63 +371,7 @@ fn time(component: &Component, name: &str, zones: &Zones) -> Option<Time> {
     times(component, name, zones)?.into_iter().next().map(|(time, _)| time)
 }
 
-// --- recurrence rules -------------------------------------------------------
-
-struct Rule {
-    text: String,
-    frequency: String,
-    interval: i64,
-    count: i64,
-    /// The end as written, and whether it was in UTC.
-    until: Option<(NaiveDateTime, bool)>,
-}
-
-impl Rule {
-    /// None for a rule without a frequency or with an end that is no date.
-    fn parse(value: &str) -> Option<Self> {
-        let mut rule =
-            Rule { text: String::new(), frequency: String::new(), interval: 1, count: 0, until: None };
-        for part in value.trim().split(';') {
-            let Some((key, value)) = part.split_once('=') else { continue };
-            let (key, value) = (key.trim().to_uppercase(), value.trim().to_uppercase());
-            match key.as_str() {
-                "UNTIL" => {
-                    rule.until = Some(parse_wall(&value)?);
-                    continue;
-                }
-                // Some calendars write COUNT=-1 for "no end".
-                "COUNT" if value.starts_with('-') => continue,
-                "COUNT" => rule.count = value.parse().unwrap_or(0),
-                "INTERVAL" => rule.interval = value.parse().unwrap_or(1).max(1),
-                "FREQ" => rule.frequency.clone_from(&value),
-                "WKST" | "BYSETPOS" | "BYMONTH" | "BYMONTHDAY" | "BYYEARDAY" | "BYWEEKNO" | "BYDAY"
-                | "BYHOUR" | "BYMINUTE" | "BYSECOND" => {}
-                _ => continue,
-            }
-            if !rule.text.is_empty() {
-                rule.text.push(';');
-            }
-            let _ = write!(rule.text, "{key}={value}");
-        }
-        (!rule.frequency.is_empty()).then_some(rule)
-    }
-
-    /// The rule's wall clock times from `low` to `high`. They are computed as if
-    /// the wall clock were UTC, so a meeting stays at its hour when clocks
-    /// change.
-    fn expand(
-        &self,
-        start: NaiveDateTime,
-        low: NaiveDateTime,
-        high: NaiveDateTime,
-    ) -> Option<Vec<NaiveDateTime>> {
-        let start: DateTime<rrule::Tz> = rrule::Tz::UTC.from_utc_datetime(&start);
-        let rule = self.text.parse::<RRule<Unvalidated>>().ok()?.validate(start).ok()?;
-        let set = RRuleSet::new(start).rrule(rule).limit();
-        let walls = set.into_iter().map(|time| time.naive_utc());
-        Some(walls.take_while(|wall| *wall <= high).filter(|wall| *wall >= low).collect())
-    }
-}
+// --- repeat rules -----------------------------------------------------------
 
 #[derive(PartialEq)]
 enum Verdict {
@@ -431,17 +386,16 @@ enum Verdict {
 const MAX_WALK: i64 = 200_000;
 
 fn verdict(rule: &Rule, start: Option<i64>, window: (i64, i64)) -> Verdict {
-    let step = match rule.frequency.as_str() {
-        "SECONDLY" => rule.interval,
-        "MINUTELY" => rule.interval.saturating_mul(60),
-        _ => return Verdict::Keep,
-    };
-    let mut end = window.1;
-    if let Some((until, _)) = rule.until {
-        end = end.min(until.and_utc().timestamp());
+    if rule.every > Every::Minute {
+        return Verdict::Keep;
     }
-    if let (Some(start), true) = (start, rule.count > 0) {
-        end = end.min(start.saturating_add((rule.count - 1).saturating_mul(step)));
+    let step = rule.interval * rule.every.seconds();
+    let mut end = window.1;
+    if let Some(until) = rule.until {
+        end = end.min(epoch(until));
+    }
+    if let (Some(start), Some(count)) = (start, rule.count) {
+        end = end.min(start.saturating_add((count - 1).saturating_mul(step)));
     }
     if end < window.0 {
         return Verdict::Gone;
@@ -464,10 +418,10 @@ struct Entry<'c, 'a> {
     start: Time,
     end: Time,
     /// Which occurrence of the series it replaces; empty for the series itself.
-    replaces: Vec<NaiveDateTime>,
+    replaces: Vec<DateTime>,
     and_future: bool,
     /// How far a change to all later occurrences moves them.
-    moved: Duration,
+    moved: SignedDuration,
     sequence: i64,
 }
 
@@ -478,10 +432,14 @@ impl<'c, 'a> Entry<'c, 'a> {
             time(component, "DTEND", zones)?
         } else if component.all("DURATION").next().is_some() {
             let length = parse_duration(component.raw("DURATION"))?;
-            let whole_days = length.num_seconds() % 86_400 == 0;
-            Time { wall: start.wall + length, is_date: start.is_date && whole_days, ..start.clone() }
+            let whole_days = length.as_secs() % 86_400 == 0;
+            Time {
+                wall: start.wall.saturating_add(length),
+                is_date: start.is_date && whole_days,
+                ..start.clone()
+            }
         } else if start.is_date {
-            Time { wall: start.wall + Duration::days(1), ..start.clone() }
+            Time { wall: start.wall.saturating_add(DAY), ..start.clone() }
         } else {
             start.clone()
         };
@@ -498,7 +456,7 @@ impl<'c, 'a> Entry<'c, 'a> {
         let id = if id.is_some() { Some(time(component, "RECURRENCE-ID", zones)?) } else { None };
         let moved = match &id {
             Some(id) if and_future => id.clone().within(start.zone.as_ref()).until(&start),
-            _ => Duration::zero(),
+            _ => SignedDuration::ZERO,
         };
         Some(Entry {
             component,
@@ -523,7 +481,7 @@ pub struct Occurrence<'c, 'a> {
 }
 
 impl Occurrence<'_, '_> {
-    fn is_within(&self, (from, to): (NaiveDateTime, NaiveDateTime)) -> bool {
+    fn is_within(&self, (from, to): (DateTime, DateTime)) -> bool {
         let (start, end) = (self.start.utc(), self.end.utc());
         if start == end { from <= start && start < to } else { start < to && from < end }
     }
@@ -535,7 +493,7 @@ impl Occurrence<'_, '_> {
 fn expand<'c, 'a>(
     components: &[&'c Component<'a>],
     zones: &Zones,
-    span: (NaiveDateTime, NaiveDateTime),
+    span: (DateTime, DateTime),
 ) -> Option<Vec<Occurrence<'c, 'a>>> {
     let mut series: Option<Entry> = None;
     let mut changes: Vec<Entry> = Vec::new();
@@ -548,7 +506,7 @@ fn expand<'c, 'a>(
         }
     }
     // The newest version of each changed occurrence, by every name it goes by.
-    let mut latest: HashMap<NaiveDateTime, usize> = HashMap::new();
+    let mut latest: HashMap<DateTime, usize> = HashMap::new();
     for (index, change) in changes.iter().enumerate() {
         for id in &change.replaces {
             let newest = latest.entry(*id).or_insert(index);
@@ -560,7 +518,7 @@ fn expand<'c, 'a>(
 
     let mut found = Vec::new();
     let mut used: HashSet<usize> = HashSet::new();
-    let mut skipped: HashSet<NaiveDateTime> = HashSet::new();
+    let mut skipped: HashSet<DateTime> = HashSet::new();
     if let Some(series) = &series {
         let exceptions = times(series.component, "EXDATE", zones)?;
         let extra = times(series.component, "RDATE", zones)?;
@@ -569,10 +527,10 @@ fn expand<'c, 'a>(
         let zone =
             [&series.start, &series.end].into_iter().chain(listed()).find_map(|time| time.zone.clone());
         let start = series.start.clone().within(zone.as_ref());
-        let skipped_days: HashSet<NaiveDate> =
+        let skipped_days: HashSet<Date> =
             exceptions.iter().filter(|(time, _)| time.is_date).map(|(time, _)| time.wall.date()).collect();
         skipped.extend(exceptions.iter().flat_map(|(time, _)| time.ids()));
-        let lengths: HashMap<NaiveDateTime, Duration> = extra
+        let lengths: HashMap<DateTime, SignedDuration> = extra
             .iter()
             .filter_map(|(time, length)| length.map(|length| (time, length)))
             .flat_map(|(time, length)| time.ids().into_iter().map(move |id| (id, length)))
@@ -584,26 +542,26 @@ fn expand<'c, 'a>(
         // exact test comes last.
         let reach = std::iter::once(series)
             .chain(future.iter().copied())
-            .map(|entry| entry.start.until(&entry.end) + entry.moved.abs())
+            .map(|entry| entry.start.until(&entry.end).saturating_add(entry.moved.abs()))
             .max()
             .unwrap_or_default()
-            + Duration::days(2);
-        let (low, high) = (span.0 - reach, span.1 + reach);
+            .saturating_add(DAY * 2);
+        let (low, high) = (span.0.saturating_sub(reach), span.1.saturating_add(reach));
 
-        let mut walls: Vec<NaiveDateTime> =
+        let mut walls: Vec<DateTime> =
             extra.into_iter().map(|(time, _)| in_zone(time, zone.as_ref()).wall).collect();
         let mut last_until = None;
         for property in series.component.all("RRULE") {
             let rule = Rule::parse(property.value)?;
             // An end is meant in UTC when the series has a time zone, whether
             // the feed says so or not, and on the wall clock when it has none.
-            let until = rule.until.map(|(until, _)| match &zone {
-                _ if all_days => until.date().and_time(NaiveTime::MIN),
+            let until = rule.until.map(|until| match &zone {
+                _ if all_days => until.start_of_day(),
                 Some(zone) => zone.to_wall(until),
                 None => until,
             });
             last_until = last_until.max(until);
-            walls.extend(rule.expand(start.wall, low, until.map_or(high, |until| until.min(high)))?);
+            walls.extend(rule.expand(start.wall, low, until.map_or(high, |until| until.min(high))));
         }
         if last_until.is_none_or(|until| start.wall <= until) {
             walls.push(start.wall);
@@ -631,8 +589,8 @@ fn expand<'c, 'a>(
                 let length = ids.iter().rev().find_map(|id| lengths.get(id).copied());
                 let length = length.unwrap_or_else(|| source.start.until(&source.end));
                 let is_date = series.start.is_date;
-                let begin = Time { wall: begin.wall + source.moved, is_date, ..begin };
-                let end = Time { wall: begin.wall + length, ..begin.clone() };
+                let begin = Time { wall: begin.wall.saturating_add(source.moved), is_date, ..begin };
+                let end = Time { wall: begin.wall.saturating_add(length), ..begin.clone() };
                 source.occurrence(begin, end)
             };
             if occurrence.is_within(span) {
@@ -670,9 +628,9 @@ pub struct Expansion<'c, 'a> {
 
 /// Every occurrence in the window, in the order of the feed.
 pub fn occurrences<'c, 'a>(calendars: &'c Component<'a>, window: (i64, i64)) -> Expansion<'c, 'a> {
-    let utc = |epoch: i64| DateTime::from_timestamp(epoch, 0).unwrap_or_default().naive_utc();
+    let utc = |epoch: i64| TimeZone::UTC.to_datetime(timestamp(epoch));
     let span = (utc(window.0), utc(window.1));
-    let zones = Zones::read(calendars, span.1 + Duration::days(400));
+    let zones = Zones::read(calendars, span.1.saturating_add(DAY * 400));
     let mut out = Expansion::default();
     let mut order: Vec<Vec<&Component>> = Vec::new();
     let mut by_uid: HashMap<String, usize> = HashMap::new();

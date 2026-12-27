@@ -3,7 +3,9 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
-use chrono::{Days, Duration, Local, NaiveDate, NaiveDateTime, NaiveTime, Offset, TimeZone};
+use jiff::civil::{Date, DateTime};
+use jiff::tz::{AmbiguousOffset, TimeZone};
+use jiff::{SignedDuration, Timestamp, ToSpan};
 use serde::Serialize;
 use serde_json::Value;
 use sha1::{Digest, Sha1};
@@ -30,9 +32,9 @@ pub struct Event {
     /// An all-day entry's days, the last one exclusive: its epochs are the
     /// midnights of the time zone it was written in.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub date: Option<NaiveDate>,
+    pub date: Option<Date>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub end_date: Option<NaiveDate>,
+    pub end_date: Option<Date>,
     /// Which rule found the link, for `--diagnose` only.
     #[serde(skip)]
     pub join_rule: &'static str,
@@ -110,31 +112,39 @@ pub fn sort(events: &mut [Event]) {
 
 /// The UTC time of a wall clock reading. The earlier one when the clock shows it
 /// twice; one the clock skips counts on from before the jump.
-pub fn wall_to_utc<Tz: TimeZone>(zone: &Tz, wall: NaiveDateTime) -> NaiveDateTime {
-    let utc = |offset: Tz::Offset| wall - offset.fix();
-    let found = zone.offset_from_local_datetime(&wall);
-    found.clone().earliest().into_iter().chain(found.latest()).map(utc).min().unwrap_or_else(|| {
-        let before = zone.offset_from_utc_datetime(&(wall - Duration::days(1)));
-        utc(before)
-    })
+pub fn wall_to_utc(zone: &TimeZone, wall: DateTime) -> DateTime {
+    let offset = match zone.to_ambiguous_timestamp(wall).offset() {
+        AmbiguousOffset::Unambiguous { offset } => offset,
+        AmbiguousOffset::Gap { before, .. } | AmbiguousOffset::Fold { before, .. } => before,
+    };
+    wall.saturating_sub(SignedDuration::from_secs(offset.seconds().into()))
 }
 
-pub fn local_epoch(wall: NaiveDateTime) -> i64 {
-    wall_to_utc(&Local, wall).and_utc().timestamp()
+/// The epoch of a time in UTC.
+pub fn epoch(utc: DateTime) -> i64 {
+    utc.duration_since(TimeZone::UTC.to_datetime(Timestamp::UNIX_EPOCH)).as_secs()
 }
 
-pub fn midnight(date: NaiveDate) -> i64 {
-    local_epoch(date.and_time(NaiveTime::MIN))
+pub fn timestamp(epoch: i64) -> Timestamp {
+    Timestamp::from_second(epoch).unwrap_or_default()
 }
 
-pub fn local_time(epoch: i64) -> NaiveDateTime {
-    Local.timestamp_opt(epoch, 0).single().unwrap_or_default().naive_local()
+pub fn local_epoch(wall: DateTime) -> i64 {
+    epoch(wall_to_utc(&TimeZone::system(), wall))
+}
+
+pub fn midnight(date: Date) -> i64 {
+    local_epoch(date.at(0, 0, 0, 0))
+}
+
+pub fn local_time(epoch: i64) -> DateTime {
+    TimeZone::system().to_datetime(timestamp(epoch))
 }
 
 /// An end computed as start plus a day of seconds lands an hour short of
 /// midnight on a 25-hour day.
-fn nearest_local_date(epoch: i64) -> NaiveDate {
-    (local_time(epoch) + Duration::hours(12)).date()
+fn nearest_local_date(epoch: i64) -> Date {
+    local_time(epoch).saturating_add(SignedDuration::from_hours(12)).date()
 }
 
 /// The agenda's window: from today's midnight to the midnight after tomorrow,
@@ -142,7 +152,7 @@ fn nearest_local_date(epoch: i64) -> NaiveDate {
 pub fn window(config: &Config, now: i64) -> (i64, i64) {
     let today = local_time(now).date();
     let start = midnight(today).min(now - config.int("grace_seconds")).max(0);
-    let end = midnight(today + Days::new(2)).max(now + config.int("lookahead_minutes") * 60);
+    let end = midnight(today.saturating_add(2.days())).max(now + config.int("lookahead_minutes") * 60);
     (start, end)
 }
 
@@ -233,7 +243,7 @@ pub fn previous_events(cache: &Value) -> Vec<Event> {
 
 fn stored_event(item: &Value) -> Option<Event> {
     let text = |key: &str| item[key].as_str().unwrap_or_default();
-    let day = |key: &str| text(key).parse::<NaiveDate>().ok();
+    let day = |key: &str| text(key).parse::<Date>().ok();
     let all_day = item["all_day"] == true;
     let mut start = item["start"].as_i64()?;
     let mut end = item["end"].as_i64().unwrap_or(start).max(start);

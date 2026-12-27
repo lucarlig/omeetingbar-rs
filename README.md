@@ -1,5 +1,7 @@
 # OMeetingBar in Rust
 
+[![CI](https://github.com/lucarlig/omeetingbar-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/lucarlig/omeetingbar-rs/actions/workflows/ci.yml)
+
 Your next meeting in the [Omarchy](https://omarchy.org) bar, an agenda popup, and a fullscreen
 alert before a meeting starts.
 
@@ -30,26 +32,34 @@ run inside the shell.
 
 ## Setup
 
-You need Omarchy and Rust (`omarchy pkg add rust`).
-
 ```bash
-omarchy plugin add https://github.com/lucarlig/omeetingbar-rs.git
-~/.config/omarchy/plugins/io.github.lucarlig.omeetingbar/install.sh
+omarchy plugin add https://github.com/lucarlig/omeetingbar-rs.git --enable
 ```
 
-`install.sh` builds the program from the source in this repository with `cargo`, puts it on the bar, links it
-to `~/.local/bin/omeetingbar`, and creates `~/.config/omarchy/omeetingbar.json` if there is none. It
+Then click "Set up" in the bar. It downloads the program for your computer (4 MB), links it to
+`~/.local/bin/omeetingbar`, and creates `~/.config/omarchy/omeetingbar.json` if there is none. It
 needs no root rights and changes nothing else. A `~/.local/bin/omeetingbar` that is not from this
-plugin is left alone: the script stops before it changes anything.
+plugin is left alone. All that is left is the [Google login](#google-login) or an [iCal feed](#ical-feeds).
 
 Coming from the original: run `omarchy plugin disable io.github.disy-mk.omeetingbar` first. Your
 `~/.config/omarchy/omeetingbar.json` keeps working, and `"backend": "eds"` now means `"google"`.
 Calendar UIDs in `calendars_exclude` were Evolution's own; use the calendar's name or its Google
 calendar ID instead.
 
-To update, run `git pull && ./install.sh && omarchy restart shell` in the plugin folder. To
-remove it, run `./install.sh --uninstall` there, then
-`omarchy plugin remove io.github.lucarlig.omeetingbar`. Your settings file stays.
+GitHub builds the program from the source of each version, for x86_64 and ARM computers
+([releases](https://github.com/lucarlig/omeetingbar-rs/releases)). "Set up" checks the download
+against the release's checksums. To see for yourself which commit a file was built from:
+
+```bash
+gh attestation verify bin/omeetingbar --repo lucarlig/omeetingbar-rs
+```
+
+To build it on your computer instead, run `./install.sh --build` in the plugin folder,
+`~/.config/omarchy/plugins/io.github.lucarlig.omeetingbar`. That needs Rust.
+
+To update, run `omarchy plugin update io.github.lucarlig.omeetingbar && omarchy restart shell`, then
+click "Update the program" in the popup. To remove it, run `./install.sh --uninstall` in the
+plugin folder, then `omarchy plugin remove io.github.lucarlig.omeetingbar`. Your settings file stays.
 
 ## Google login
 
@@ -157,12 +167,15 @@ program at `~/.config/omarchy/teams-meeting/teams-meeting-handoff`, it gets the 
 ```bash
 cargo build
 LC_ALL=C.UTF-8 TZ=Europe/Berlin cargo test
-cargo clippy --all-targets -- -D warnings && cargo fmt --check
+cargo clippy --all-targets -- -D warnings && cargo fmt --check && cargo deny check
 cargo run -- fetch --backend demo --print
 ```
 
 `tests/fixtures/original.json` holds the answers of the Python original to invented input: 445
 calendars, 225 join links and 100 config files. The tests hold the Rust code to them.
+
+GitHub runs the same checks on every push. To release, set the version in `manifest.json`,
+`Cargo.toml` and `Service.qml`, then push the tag `v` and that version: GitHub builds the files and publishes them.
 
 ## License
 

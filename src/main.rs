@@ -21,6 +21,7 @@ mod messages;
 mod notify;
 #[cfg(test)]
 mod original_tests;
+mod repeat;
 mod text;
 mod windows_zones;
 
@@ -43,7 +44,7 @@ fn main() -> ExitCode {
         env::args_os().skip(1).map(|arg| arg.to_string_lossy().into_owned()).collect();
     let command = if args.is_empty() { String::new() } else { args.remove(0) };
     lang::choose("");
-    let now = chrono::Utc::now().timestamp();
+    let now = jiff::Timestamp::now().as_second();
     let result = match command.as_str() {
         "agenda" => return agenda::run(&args, now),
         "fetch" => return fetch::run(&args, now),

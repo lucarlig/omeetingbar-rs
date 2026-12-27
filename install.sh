@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
-# Builds the program, and puts the plugin on the Omarchy bar. Run it again after
+# Downloads the program, and puts the plugin on the Omarchy bar. Run it again after
 # an update. It never calls sudo and leaves an existing config alone.
 #
-#   ./install.sh              build, install, enable
+#   ./install.sh              download, install, enable
+#   ./install.sh --build      the same, but build the program here, with Rust
+#   ./install.sh --program    only download the program; the button in the bar does this
 #   ./install.sh --uninstall  disable the plugin, remove what this script made
 set -euo pipefail
 
@@ -12,10 +14,12 @@ config="$HOME/.config/omarchy/omeetingbar.json"
 link="$HOME/.local/bin/omeetingbar"
 cache="${XDG_CACHE_HOME:-$HOME/.cache}/omeetingbar"
 runtime="${XDG_RUNTIME_DIR:-/run/user/$UID}/omeetingbar"
+mode=${1:-}
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 
 fail() {
   printf 'install.sh: %s\n' "$*" >&2
+  [[ $mode != --program ]] || omarchy-notification-send --app-name OMeetingBar -u normal "OMeetingBar" "$*"
   exit 1
 }
 
@@ -29,9 +33,31 @@ link_is_free() {
   [[ $(readlink -- "$link") == */"$id"/bin/omeetingbar ]]
 }
 
+# The program that GitHub built from the source of this version.
+download() {
+  local version
+  version=$(jq -r .version "$here/manifest.json")
+  files=$(mktemp -d)
+  trap 'rm -rf -- "$files"' EXIT
+  curl -fsSL --fail-early --proto '=https' --output-dir "$files" --remote-name-all \
+    "https://github.com/lucarlig/omeetingbar-rs/releases/download/v$version/{omeetingbar-$(uname -m),SHA256SUMS}" ||
+    fail "cannot download version $version for $(uname -m). To build it here instead: ./install.sh --build"
+  (cd "$files" && sha256sum --check --strict --quiet --ignore-missing SHA256SUMS) || fail "the download is damaged"
+  install -Dm755 "$files/omeetingbar-$(uname -m)" "$here/bin/omeetingbar.new"
+  mv -- "$here/bin/omeetingbar.new" "$here/bin/omeetingbar"
+}
+
+# What the program needs around it. The version tells the bar that it is there.
+finish() {
+  [[ -e $config ]] || install -Dm600 "$here/config.example.json" "$config"
+  mkdir -p "${link%/*}"
+  ! link_is_free || ln -sfn "$here/bin/omeetingbar" "$link"
+  jq -r .version "$here/manifest.json" >"$here/bin/version"
+}
+
 [[ ${here##*/} == "$id" ]] || fail "clone the repository into ~/.config/omarchy/plugins/$id"
 
-case "${1:-}" in
+case "$mode" in
   --uninstall)
     omarchy plugin disable "$id"
     [[ -L $link && $(readlink -- "$link") == "$here"/* ]] && rm -- "$link"
@@ -41,32 +67,33 @@ case "${1:-}" in
     echo "To delete the plugin:    omarchy plugin remove $id"
     exit 0
     ;;
-  "") ;;
-  *) fail "unknown option: $1" ;;
+  --program)
+    download
+    finish
+    exit 0
+    ;;
+  "" | --build) ;;
+  *) fail "unknown option: $mode" ;;
 esac
 
 # Everything that can say no comes before the first change.
-command -v cargo >/dev/null || fail "Rust is missing. Install it with: omarchy pkg add rust"
+[[ -z $mode ]] || command -v cargo >/dev/null || fail "Rust is missing"
 plugin_enabled "$original" && fail "the original OMeetingBar is still on. Both use the same names, so switch it off first:
     omarchy plugin disable $original && ./install.sh"
 link_is_free || fail "$link is not from this plugin. Move it away first."
 
-# Built outside the plugin folder: the shell reloads the plugin whenever a file
-# in here changes.
-# The fixed address saves about 1.5 MB per run: a relocatable program rewrites its
-# time zone tables at every start.
-CARGO_TARGET_DIR="$cache/target" cargo rustc --release --locked --bin omeetingbar \
-  --manifest-path "$here/Cargo.toml" -- -C relocation-model=static
-mkdir -p "$here/bin"
-install -m755 "$cache/target/release/omeetingbar" "$here/bin/omeetingbar.new"
-mv -- "$here/bin/omeetingbar.new" "$here/bin/omeetingbar"
+if [[ -z $mode ]]; then
+  download
+else
+  # Built outside the plugin folder: the shell reloads the plugin whenever a file
+  # in here changes.
+  cargo build --release --locked --manifest-path "$here/Cargo.toml" --target-dir "$cache/target"
+  install -Dm755 "$cache/target/release/omeetingbar" "$here/bin/omeetingbar.new"
+  mv -- "$here/bin/omeetingbar.new" "$here/bin/omeetingbar"
+fi
 
 omarchy plugin validate "$here"
-[[ -e $config ]] || install -Dm600 "$here/config.example.json" "$config"
-mkdir -p "${link%/*}"
-# Again, as the build took a while.
-link_is_free || fail "$link is not from this plugin. Move it away first."
-ln -sfn "$here/bin/omeetingbar" "$link"
+finish
 
 omarchy-shell shell rescanPlugins
 for _ in {1..50}; do

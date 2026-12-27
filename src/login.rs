@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use chrono::Utc;
+use jiff::Timestamp;
 use rustix::process::{Pid, Signal, kill_process};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -131,12 +131,12 @@ async fn goa_access(renew: bool) -> zbus::Result<Access> {
     let accounts = accounts_changed_at();
     if !renew {
         let saved = keyring::load(&bus).await.unwrap_or_default();
-        if let Some(tokens) = kept(&saved, accounts, Utc::now().timestamp()) {
+        if let Some(tokens) = kept(&saved, accounts, Timestamp::now().as_second()) {
             return Ok(Access { tokens: tokens.into_iter().map(Ok).collect(), is_kept: true });
         }
     }
     let passes = with_helper(&bus).await?;
-    let now = Utc::now().timestamp();
+    let now = Timestamp::now().as_second();
     let left = passes.iter().map(|pass| pass.as_ref().map_or(0, |(_, left)| i64::from(*left))).min();
     let tokens: Vec<Result<String, LoginError>> =
         passes.into_iter().map(|pass| pass.map(|(token, _)| token)).collect();
