@@ -100,8 +100,8 @@ pub static MESSAGES: &[(&str, &str, &str)] = &[
     ),
     (
         "noEnabledCalendar",
-        "Google-Konto vorhanden, aber in Google Kalender ist kein Kalender ausgewählt.",
-        "Google account present, but no calendar is ticked in Google Calendar.",
+        "Google-Konto vorhanden, aber ohne Kalender.",
+        "Google account present, but it has no calendar.",
     ),
     ("calendarLabel", "Kalender %d", "Calendar %d"),
     (

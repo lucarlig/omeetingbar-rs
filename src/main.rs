@@ -1,6 +1,7 @@
 //! The program behind the OMeetingBar plugin, which runs its `fetch`, `notify`
 //! and `join` commands.
 
+mod agenda;
 mod cache;
 mod config;
 mod demo;
@@ -32,6 +33,7 @@ Usage: omeetingbar COMMAND
   login [--client FILE]   sign in with Google in the default browser
   logout                  remove that login
   fetch [options]         read the calendars (fetch --help)
+  agenda DATE [--refresh] print six weeks of Google Calendar as JSON
   join ID | --url URL     open a meeting
   notify                  send the notification described on stdin";
 
@@ -42,6 +44,7 @@ fn main() -> ExitCode {
     lang::choose("");
     let now = chrono::Utc::now().timestamp();
     let result = match command.as_str() {
+        "agenda" => return agenda::run(&args, now),
         "fetch" => return fetch::run(&args, now),
         "notify" => return notify::run(),
         "join" => return join::run(&args, now),

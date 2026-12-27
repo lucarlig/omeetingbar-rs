@@ -42,7 +42,7 @@ pub struct Calendar {
 #[derive(Default)]
 pub struct Fetched {
     pub calendars: Vec<Calendar>,
-    /// Calendars that are switched on but could not be read: place in the list,
+    /// Calendars that could not be read: place in the list,
     /// uid and reason.
     pub failed: Vec<(usize, String, String)>,
     /// Accounts whose list of calendars could not be read.
@@ -57,11 +57,12 @@ struct Listed {
     name: String,
 }
 
-/// The calendars that are ticked in Google Calendar.
+/// Every calendar of the account, ticked in Google Calendar or not, as GNOME
+/// shows them too: a meeting that is missing is worse than one too many. Google
+/// leaves out those that are hidden from the list.
 fn parse_list(answer: &Value) -> Vec<Listed> {
     let items = answer["items"].as_array().into_iter().flatten();
     items
-        .filter(|item| item["selected"] == true || item["primary"] == true)
         .filter_map(|item| {
             let name = item["summaryOverride"].as_str().or(item["summary"].as_str());
             Some(Listed { id: item["id"].as_str()?.to_string(), name: name.unwrap_or_default().to_string() })
@@ -83,8 +84,7 @@ pub fn fetch(excluded: &BTreeSet<String>, window: (i64, i64)) -> Result<Fetched,
     let mut place = 0;
     for token in tokens {
         let listed = token.and_then(|token| {
-            let query =
-                [("maxResults", "250"), ("fields", "items(id,summary,summaryOverride,selected,primary)")];
+            let query = [("maxResults", "250"), ("fields", "items(id,summary,summaryOverride)")];
             let answer =
                 http::get_json(&agent, &format!("{API}/users/me/calendarList"), &query, &token, left());
             Ok((answer.map_err(refused)?, token))
@@ -418,13 +418,13 @@ mod tests {
     }
 
     #[test]
-    fn calendars_that_are_switched_off_in_google_are_left_out() {
+    fn calendars_that_are_not_ticked_in_google_count_too() {
         let list = json!({"items": [
             {"id": "me@example.com", "summary": "me@example.com", "primary": true},
             {"id": "a", "summary": "A", "summaryOverride": "Team", "selected": true},
             {"id": "b", "summary": "B"}]});
         let names: Vec<String> = parse_list(&list).into_iter().map(|listed| listed.name).collect();
-        assert_eq!(names, ["me@example.com", "Team"]);
+        assert_eq!(names, ["me@example.com", "Team", "B"]);
     }
 
     fn calendar(uid: &str, titles: &[&str]) -> Calendar {

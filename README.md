@@ -16,12 +16,15 @@ Measured on one laptop (Apple M1 Pro, Arch Linux ARM) with one Google account an
 | | Original 1.5.0 | This version |
 |---|---|---|
 | Calendar services that stay running | about 85 MB | 0 MB with its own login, about 20 MB with GNOME Online Accounts |
-| Peak of one calendar check | 76 MB | 7 MB, or 8 MB when it also asks Google |
-| Private memory in that peak | 40 MB | 1.7 MB, or 2.7 MB |
+| Peak of one calendar check | 76 MB | 4 MB, or 8 MB when it asks the network |
+| Private memory in that peak | 40 MB | 0.4 MB, or 2.7 MB |
 
-A check runs once a minute and ends after a second or two. The rest of its peak is the program file and
-shared system libraries, which Linux can drop when it needs the memory. The bar entry, the popup and the alert
-are still QML, because the Omarchy shell only loads QML. They run inside the shell.
+A check runs once a minute. It reads a local copy and ends after some 15 ms. Every fifth one asks the
+network and takes a second or two. Most of the peak is the program file and shared system libraries,
+which Linux can drop when it needs the memory.
+
+The bar entry, the popup and the alert are still QML, because the Omarchy shell only loads QML. They
+run inside the shell.
 
 ## Setup
 
@@ -59,7 +62,8 @@ Either way you sign in with your default browser. The program can only read your
 add your Google account with the calendar switched on. It is used when there is no login of the
 program's own.
 
-The bar shows the calendars that are ticked in Google Calendar.
+The bar shows every calendar of the account, also those that are not ticked in Google Calendar. Hide one
+with `calendars_exclude`.
 
 ## iCal feeds
 
@@ -83,7 +87,7 @@ in the file show up in the bar's tooltip.
 | `ics_urls` | `[]` | iCal links for `ics`; treated as secrets |
 | `include_google_calendar` | `false` | With `ics`: read Google as well |
 | `lookahead_minutes` | `10080` | How far ahead to look, at most 30 days |
-| `refresh_seconds` | `300` | How often Google is asked |
+| `refresh_seconds` | `300` | How often Google and the feeds are asked; a click on refresh asks at once |
 | `fetch_interval_seconds` | `60` | How often a check runs, 5 to 900 |
 | `alert_lead_seconds` | `60` | Alert this long before the start |
 | `auto_dismiss_seconds` | `90` | The alert closes after this long; `0` for 10 minutes |
@@ -107,8 +111,9 @@ omarchy-shell omeetingbar-agenda toggle   # open or close the agenda
 omarchy-shell omeetingbar status          # state as JSON, without titles
 omarchy-shell omeetingbar test            # the alert, now
 omeetingbar fetch --diagnose              # what works and what does not
-omeetingbar fetch --refresh               # ask Google now
+omeetingbar fetch --refresh               # ask the network now
 omeetingbar fetch --in-seconds 90         # a test meeting in 90 seconds
+omeetingbar agenda 2026-01-01             # six weeks of Google Calendar as JSON, for other widgets
 omeetingbar login | logout
 ```
 
@@ -124,7 +129,7 @@ program at `~/.config/omarchy/teams-meeting/teams-meeting-handoff`, it gets the 
 
 ## Privacy
 
-- The meeting cache and Google's local copy are in `$XDG_RUNTIME_DIR/omeetingbar/`, readable by you
+- The meeting cache and the local copies of Google and the feeds are in `$XDG_RUNTIME_DIR/omeetingbar/`, readable by you
   only and gone after a reboot.
 - The program's own login is in `~/.local/state/omeetingbar/google.json`, readable by you only but
   not encrypted. `omeetingbar logout` revokes and deletes it.

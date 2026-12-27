@@ -1,10 +1,14 @@
 //! The iCal feeds of `ics_urls`. Their URLs are secrets: a problem names a feed
 //! by its place in the list only.
+//!
+//! Each feed is downloaded every `refresh_seconds`. In between, runs read what it
+//! held from `feeds.json` beside the cache.
 
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::config::Config;
@@ -12,8 +16,10 @@ use crate::event::{Details, Event, MAX_EVENTS, Reading, SourceError, carried, pr
 use crate::http::{self, Failure};
 use crate::ical::{Component, Occurrence, occurrences, unfold};
 use crate::inject::TEST_CALENDAR;
-use crate::msg;
 use crate::text::short;
+use crate::{cache, msg};
+
+pub const COPY_FILE: &str = "feeds.json";
 
 /// For all downloads together: the service ends a run after 45 s, and a run it
 /// ends writes no cache.
@@ -112,7 +118,44 @@ fn download(url: &str, index: usize, key: &str, left: Duration, window: (i64, i6
     read_text(&text, index, key, window).ok_or_else(|| msg!("srcUnparseable", index, "no VCALENDAR"))
 }
 
-pub fn read(config: &Config, window: (i64, i64), cache: &Value, now: i64) -> Result<Reading, SourceError> {
+/// A feed's entry in the local copy.
+fn to_copy(feed: &Feed, window: (i64, i64), now: i64) -> Value {
+    json!({
+        "read_at": now,
+        "from": window.0,
+        "until": window.1,
+        "name": feed.name,
+        "notes": feed.notes,
+        "events": feed.events,
+    })
+}
+
+/// The feed of an entry that is new enough and reaches far enough.
+fn from_copy(copy: &Value, window: (i64, i64), now: i64, max_age: i64) -> Option<Feed> {
+    let number = |key: &str| copy[key].as_i64();
+    // An age below zero means the clock went back since.
+    let is_fresh = (0..max_age).contains(&(now - number("read_at")?));
+    if !is_fresh || number("from")? > window.0 || number("until")? < window.1 {
+        return None;
+    }
+    Some(Feed {
+        name: copy["name"].as_str()?.to_string(),
+        events: previous_events(copy),
+        notes: copy["notes"].as_array()?.iter().filter_map(Value::as_str).map(str::to_string).collect(),
+        trouble: Vec::new(),
+    })
+}
+
+/// `keep` is false for runs that must not write anything.
+pub fn read(
+    config: &Config,
+    window: (i64, i64),
+    now: i64,
+    cache: &Value,
+    copy_path: &Path,
+    force: bool,
+    keep: bool,
+) -> Result<Reading, SourceError> {
     let urls: Vec<&str> =
         config.list("ics_urls").into_iter().map(str::trim).filter(|url| !url.is_empty()).collect();
     if urls.is_empty() {
@@ -120,12 +163,34 @@ pub fn read(config: &Config, window: (i64, i64), cache: &Value, now: i64) -> Res
     }
     let previous = previous_events(cache);
     let started = Instant::now();
-    let mut reading = Reading { refreshed_at: now, refresh_ok_at: now, ..Reading::default() };
+    let max_age = config.int("refresh_seconds");
+    // The window moves on until the next download.
+    let wide = (window.0, window.1 + max_age.min(86_400) + 900);
+    let old_copies = if force { Value::Null } else { cache::load(copy_path) };
+    let mut copies = Map::new();
+    let mut downloads = 0;
+    let mut oldest = now;
+    let mut reading = Reading::default();
     let mut failures = Vec::new();
     let (mut read, mut names, mut lost) = (HashSet::new(), HashSet::new(), HashSet::new());
     for (index, url) in urls.into_iter().enumerate() {
         let key = feed_key(url);
-        match download(url, index + 1, &key, BUDGET.saturating_sub(started.elapsed()), window) {
+        let copy = &old_copies[&key];
+        let feed = if let Some(feed) = from_copy(copy, window, now, max_age) {
+            oldest = oldest.min(copy["read_at"].as_i64().unwrap_or(now));
+            copies.insert(key.clone(), copy.clone());
+            Ok(feed)
+        } else {
+            downloads += 1;
+            let left = BUDGET.saturating_sub(started.elapsed());
+            download(url, index + 1, &key, left, wide).inspect(|feed| {
+                // One with broken parts is read again next time.
+                if feed.trouble.is_empty() {
+                    copies.insert(key.clone(), to_copy(feed, wide, now));
+                }
+            })
+        };
+        match feed {
             Err(failure) => {
                 failures.push(failure);
                 lost.insert(key);
@@ -144,10 +209,16 @@ pub fn read(config: &Config, window: (i64, i64), cache: &Value, now: i64) -> Res
                     names.insert(short(&feed.name, 120));
                     read.insert(key);
                 }
-                reading.events.extend(feed.events);
+                let is_current = |event: &Event| event.end > window.0 || event.start >= window.0;
+                reading.events.extend(feed.events.into_iter().filter(is_current));
             }
         }
     }
+    if keep && downloads > 0 {
+        // Without the copy, the next run downloads the feeds again.
+        let _ = cache::write(copy_path, &Value::Object(copies));
+    }
+    (reading.refreshed_at, reading.refresh_ok_at) = (oldest, oldest);
 
     if read.is_empty() {
         return Err(SourceError { message: msg!("icsNoneReadable", failures.join("; ")), keep_stale: true });
@@ -177,4 +248,31 @@ pub fn read(config: &Config, window: (i64, i64), cache: &Value, now: i64) -> Res
         reading.failure = msg!("icsProblems", failures.join("; "));
     }
     Ok(reading)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_copy_counts_while_it_is_new_and_reaches_far_enough() {
+        let text = "BEGIN:VCALENDAR\r\nX-WR-CALNAME:Team\r\nBEGIN:VEVENT\r\nUID:a\r\nSUMMARY:Standup\r\n\
+                    DTSTART:20260302T093000Z\r\nDTEND:20260302T100000Z\r\nLOCATION:https://zoom.us/j/1\r\n\
+                    END:VEVENT\r\nEND:VCALENDAR\r\n";
+        let now = 1_772_440_200;
+        let window = (now - 3600, now + 86_400);
+        let feed = read_text(text, 1, "ics-a", window).unwrap();
+        let copy = to_copy(&feed, window, now);
+
+        let again = from_copy(&copy, window, now + 299, 300).unwrap();
+        assert_eq!(again.name, "Team");
+        assert_eq!(json!(again.events), json!(feed.events));
+        assert_eq!(again.events.len(), 1);
+
+        assert!(from_copy(&copy, window, now + 300, 300).is_none(), "too old");
+        assert!(from_copy(&copy, window, now - 1, 300).is_none(), "from the future");
+        assert!(from_copy(&copy, (window.0, window.1 + 1), now, 300).is_none(), "ends too early");
+        assert!(from_copy(&copy, (window.0 - 1, window.1), now, 300).is_none(), "starts too late");
+        assert!(from_copy(&Value::Null, window, now, 300).is_none(), "a new feed");
+    }
 }

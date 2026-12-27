@@ -326,7 +326,9 @@ pub fn logout() -> Result<(), String> {
 
 /// The calendars of the login before must not be shown under the next one.
 fn forget_calendars() {
-    let _ = fs::remove_file(cache::runtime_dir().join(crate::google::STATE_FILE));
+    for copy in [crate::google::STATE_FILE, crate::agenda::COPY_FILE] {
+        let _ = fs::remove_file(cache::runtime_dir().join(copy));
+    }
 }
 
 #[cfg(test)]

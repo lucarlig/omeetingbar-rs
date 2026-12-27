@@ -964,6 +964,8 @@ Item {
     root.lastFetchOutcome = "running"
     root.fetchKilled = false
     root.fetchKillSent = false
+    // Someone who asks for it wants the network, not the local copies.
+    fetchProcess.command = [root.programPath, "fetch"].concat(reason === "ipc" ? ["--refresh"] : [])
     fetchProcess.running = true
     // Whatever asked for it, a fetch started now postdates any clock jump,
     // and reads the config as it is now. One that follows an edit holds firing

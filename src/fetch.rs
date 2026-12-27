@@ -25,7 +25,7 @@ Writes the meeting cache that the OMeetingBar plugin shows.
   --config PATH      config file (~/.config/omarchy/omeetingbar.json)
   --out PATH         cache file ($XDG_RUNTIME_DIR/omeetingbar/events.json)
   --backend NAME     google, ics or demo, whatever the config says
-  --refresh          ask Google now, whatever refresh_seconds says
+  --refresh          ask the network now, whatever refresh_seconds says
   --in-seconds N     arm a test meeting that starts in N seconds
   --print            print the JSON, write no file
   --diagnose         print a readiness report, write no file
@@ -92,6 +92,8 @@ pub fn read(
 ) -> Result<Reading, SourceError> {
     let state = options.out.with_file_name(google::STATE_FILE);
     let google = || google::read(config, window, now, &state, options.refresh, keep);
+    let copies = options.out.with_file_name(feeds::COPY_FILE);
+    let feeds = || feeds::read(config, window, now, cache, &copies, options.refresh, keep);
     match backend {
         "demo" => Ok(Reading {
             events: demo::events(now),
@@ -104,11 +106,11 @@ pub fn read(
             // patience.
             let (feeds, google) = thread::scope(|scope| {
                 let google = scope.spawn(google);
-                (feeds::read(config, window, cache, now), google.join().unwrap_or_else(|_| Err(internal())))
+                (feeds(), google.join().unwrap_or_else(|_| Err(internal())))
             });
             Ok(combine(feeds, google, cache, window.0))
         }
-        "ics" => feeds::read(config, window, cache, now),
+        "ics" => feeds(),
         _ => google(),
     }
 }
