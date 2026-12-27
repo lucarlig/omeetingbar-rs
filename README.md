@@ -15,7 +15,7 @@ Measured on one laptop (Apple M1 Pro, Arch Linux ARM) with one Google account an
 
 | | Original 1.5.0 | This version |
 |---|---|---|
-| Calendar services that stay running | about 85 MB | 0 MB with its own login, about 20 MB with GNOME Online Accounts |
+| Calendar services that stay running | about 85 MB | 0 MB with its own login, 20 to 30 MB with GNOME Online Accounts |
 | Peak of one calendar check | 76 MB | 4 MB, or 8 MB when it asks the network |
 | Private memory in that peak | 40 MB | 0.4 MB, or 2.7 MB |
 
