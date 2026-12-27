@@ -6,7 +6,7 @@
   "author": "lucarlig",
   "license": "MIT",
   "homepage": "https://github.com/lucarlig/omeetingbar-rs",
-  "description": "MeetingBar for Omarchy with a small Rust backend: your next meeting in the bar, an agenda popup, and a fullscreen alert before a meeting starts that you cannot miss.",
+  "description": "Your next meeting in the bar, an agenda popup, and a fullscreen alert before a meeting starts, made to use very little RAM. This is OMeetingBar with its Python backend rewritten in Rust. It needs no GNOME calendar services, which keep about 85 MB running all the time, and a calendar check peaks at 4 to 8 MB instead of 76 MB.",
   "kinds": [
     "service",
     "overlay",
