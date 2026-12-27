@@ -1,0 +1,148 @@
+# OMeetingBar in Rust
+
+Your next meeting in the [Omarchy](https://omarchy.org) bar, an agenda popup, and a fullscreen
+alert before a meeting starts.
+
+This is [OMeetingBar](https://github.com/disy-mk/OMeetingBar) by Manuel Knitza with its Python
+backend rewritten in Rust. It looks and behaves the same, and needs no Evolution Data Server, no
+WebKit and no Python.
+
+![The agenda popup](docs/screenshots/agenda.png)
+
+## Memory
+
+Measured on one laptop (Apple M1 Pro, Arch Linux ARM) with one Google account and one iCal feed:
+
+| | Original 1.5.0 | This version |
+|---|---|---|
+| Calendar services that stay running | about 85 MB | 0 MB with its own login, about 20 MB with GNOME Online Accounts |
+| Peak of one calendar check | 74 MB | 13 MB |
+
+A check runs once a minute and ends after about a second. The bar entry, the popup and the alert
+are still QML, because the Omarchy shell only loads QML. They run inside the shell.
+
+## Setup
+
+You need Omarchy and Rust (`omarchy pkg add rust`).
+
+```bash
+git clone https://github.com/lucarlig/omeetingbar-rs ~/.config/omarchy/plugins/io.github.lucarlig.omeetingbar
+cd ~/.config/omarchy/plugins/io.github.lucarlig.omeetingbar
+./install.sh
+```
+
+Coming from the original: run `omarchy plugin disable io.github.disy-mk.omeetingbar` first. Your
+`~/.config/omarchy/omeetingbar.json` keeps working, and `"backend": "eds"` now means `"google"`.
+Calendar UIDs in `calendars_exclude` were Evolution's own; use the calendar's name or its Google
+calendar ID instead.
+
+To update, run `git pull && ./install.sh && omarchy restart shell` in the plugin folder. To
+remove it, run `./install.sh --uninstall`.
+
+## Google login
+
+Either way you sign in with your default browser. The program can only read your calendars.
+
+**Its own login.** Nothing keeps running. It needs an OAuth client of your own, once:
+
+1. In the [Google Cloud console](https://console.cloud.google.com/), create a project and enable
+   the Google Calendar API.
+2. Set up the consent screen, and set its publishing status to "In production". Google ends the
+   logins of apps in "Testing" after 7 days. Without Google's review, the login page warns that
+   the app is not verified.
+3. Create an OAuth client of the type "Desktop app" and download its JSON file.
+4. Run `omeetingbar login --client FILE`. Later logins need only `omeetingbar login`.
+
+**GNOME Online Accounts.** No OAuth client needed. Install `gnome-online-accounts-gtk`, open it and
+add your Google account with the calendar switched on. It is used when there is no login of the
+program's own.
+
+The bar shows the calendars that are ticked in Google Calendar.
+
+## iCal feeds
+
+Outlook and others offer a private iCal link:
+
+```json
+{ "backend": "ics", "ics_urls": ["https://..."], "include_google_calendar": true }
+```
+
+`include_google_calendar` adds the Google account to the feeds. A meeting that is in both shows
+once. Feeds do not say whether you declined a meeting.
+
+## Settings
+
+`~/.config/omarchy/omeetingbar.json`; every key is optional and a save applies at once. Problems
+in the file show up in the bar's tooltip.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `backend` | `"google"` | `google`, `ics` or `demo` (made-up meetings) |
+| `ics_urls` | `[]` | iCal links for `ics`; treated as secrets |
+| `include_google_calendar` | `false` | With `ics`: read Google as well |
+| `lookahead_minutes` | `10080` | How far ahead to look, at most 30 days |
+| `refresh_seconds` | `300` | How often Google is asked |
+| `fetch_interval_seconds` | `60` | How often a check runs, 5 to 900 |
+| `alert_lead_seconds` | `60` | Alert this long before the start |
+| `auto_dismiss_seconds` | `90` | The alert closes after this long; `0` for 10 minutes |
+| `grace_seconds` | `300` | A meeting that started this long ago still alerts |
+| `inhibit_lead_seconds` | `600` | Keep the session from locking this long before the start |
+| `sound` | alarm clock | A file, or `false` |
+| `notify`, `notify_details` | `true` | Send a notification; with title and place |
+| `wake_display` | `true` | Turn the display on for the alert |
+| `skip_all_day`, `skip_declined` | `true` | Hide all-day entries; no alert for declined meetings |
+| `min_duration_minutes` | `0` | Hide shorter meetings |
+| `title_blocklist` | `[]` | Hide meetings with these words in the title |
+| `calendars_exclude` | `[]` | Hide calendars, by name or ID |
+| `language` | `"auto"` | `"en"` or `"de"` |
+| `colors.running`, `colors.upcoming` | `#FF9500`, `#00BEFF` | |
+| `widget.warn_minutes`, `widget.max_title_chars`, `widget.hide_when_empty` | `15`, `28`, `true` | The bar entry |
+
+## Commands
+
+```bash
+omarchy-shell omeetingbar-agenda toggle   # open or close the agenda
+omarchy-shell omeetingbar status          # state as JSON, without titles
+omarchy-shell omeetingbar test            # the alert, now
+omeetingbar fetch --diagnose              # what works and what does not
+omeetingbar fetch --refresh               # ask Google now
+omeetingbar fetch --in-seconds 90         # a test meeting in 90 seconds
+omeetingbar login | logout
+```
+
+Links to Microsoft Teams open in the Teams web app, everything else in the browser. If there is a
+program at `~/.config/omarchy/teams-meeting/teams-meeting-handoff`, it gets the Teams link first.
+
+## Limits
+
+- The alert cannot be drawn over a locked screen. The sound still plays.
+- After a reboot the agenda is empty until the first check reaches the network. The local copy is
+  kept in memory only.
+- Outlook and Teams meetings reach the bar through iCal or Google only.
+
+## Privacy
+
+- The meeting cache and Google's local copy are in `$XDG_RUNTIME_DIR/omeetingbar/`, readable by you
+  only and gone after a reboot.
+- The program's own login is in `~/.local/state/omeetingbar/google.json`, readable by you only but
+  not encrypted. `omeetingbar logout` revokes and deletes it.
+- Titles, links and feed addresses never appear in this program's error messages. A link is on a command
+  line only while a meeting is being opened, and the browser launcher logs it then.
+- Requests go to Google and to your feeds, nowhere else.
+
+## Development
+
+```bash
+cargo build
+LC_ALL=C.UTF-8 TZ=Europe/Berlin cargo test
+cargo clippy --all-targets -- -D warnings && cargo fmt --check
+cargo run -- fetch --backend demo --print
+```
+
+`tests/fixtures/original.json` holds the answers of the Python original to invented input: 445
+calendars, 225 join links and 100 config files. The tests hold the Rust code to them.
+
+## License
+
+MIT, see [LICENSE](LICENSE). The views, the agenda format and most of the rules are Manuel
+Knitza's work.

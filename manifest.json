@@ -1,0 +1,61 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.lucarlig.omeetingbar",
+  "name": "OMeetingBar",
+  "version": "2.0.0",
+  "author": "lucarlig",
+  "license": "MIT",
+  "homepage": "https://github.com/lucarlig/omeetingbar-rs",
+  "description": "MeetingBar for Omarchy with a small Rust backend: your next meeting in the bar, an agenda popup, and a fullscreen alert before a meeting starts that you cannot miss.",
+  "kinds": [
+    "service",
+    "overlay",
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "service": "Service.qml",
+    "overlay": "Alert.qml",
+    "barWidget": "Widget.qml"
+  },
+  "barWidget": {
+    "displayName": "OMeetingBar",
+    "description": "Your next meeting in the bar. Left click opens the agenda for today and tomorrow, right or middle click refreshes.",
+    "category": "Time",
+    "allowMultiple": false,
+    "defaultSection": "center",
+    "defaults": {
+      "warn_minutes": 15,
+      "max_title_chars": 28,
+      "hide_when_empty": true
+    },
+    "schema": [
+      {
+        "key": "warn_minutes",
+        "type": "integer",
+        "label": "Full colour from (minutes)",
+        "description": "This long before the start the bar entry shows its colour at full strength; before that it is slightly dimmed.",
+        "min": 0,
+        "max": 1440,
+        "step": 1,
+        "defaultValue": 15
+      },
+      {
+        "key": "max_title_chars",
+        "type": "integer",
+        "label": "Maximum title length (characters)",
+        "description": "Longer meeting titles are truncated in the bar.",
+        "min": 4,
+        "max": 200,
+        "step": 1,
+        "defaultValue": 28
+      },
+      {
+        "key": "hide_when_empty",
+        "type": "boolean",
+        "label": "Hide when the agenda is empty",
+        "description": "Off: the entry is always visible. On: it disappears only once the agenda holds no meetings at all – while it shows anything, the entry stays reachable as a dimmed placeholder.",
+        "defaultValue": true
+      }
+    ]
+  }
+}

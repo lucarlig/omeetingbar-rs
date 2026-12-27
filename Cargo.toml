@@ -1,0 +1,25 @@
+[package]
+name = "omeetingbar"
+version = "2.0.0"
+edition = "2024"
+license = "MIT"
+description = "Calendar fetcher, notifier and join helper behind the OMeetingBar plugin for Omarchy"
+repository = "https://github.com/lucarlig/omeetingbar-rs"
+
+[dependencies]
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10"
+rrule = "0.14"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha1 = "0.11"
+sha2 = "0.11"
+ureq = { version = "3", features = ["platform-verifier"] }
+zbus = { version = "6", default-features = false, features = ["default-rt"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
