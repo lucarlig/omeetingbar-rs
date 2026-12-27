@@ -1,8 +1,8 @@
 {
   "schemaVersion": 1,
   "id": "io.github.lucarlig.omeetingbar",
-  "name": "OMeetingBar",
-  "version": "2.0.0",
+  "name": "OMeetingBar Rust",
+  "version": "2.0.1",
   "author": "lucarlig",
   "license": "MIT",
   "homepage": "https://github.com/lucarlig/omeetingbar-rs",
@@ -18,7 +18,7 @@
     "barWidget": "Widget.qml"
   },
   "barWidget": {
-    "displayName": "OMeetingBar",
+    "displayName": "OMeetingBar Rust",
     "description": "Your next meeting in the bar. Left click opens the agenda for today and tomorrow, right or middle click refreshes.",
     "category": "Time",
     "allowMultiple": false,

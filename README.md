@@ -7,7 +7,7 @@ This is [OMeetingBar](https://github.com/disy-mk/OMeetingBar) by Manuel Knitza w
 backend rewritten in Rust. It looks and behaves the same, and needs no Evolution Data Server, no
 WebKit and no Python.
 
-![The agenda popup](docs/screenshots/agenda.png)
+![The agenda popup with made-up meetings](preview.png)
 
 ## Memory
 
@@ -33,10 +33,13 @@ run inside the shell.
 You need Omarchy and Rust (`omarchy pkg add rust`).
 
 ```bash
-git clone https://github.com/lucarlig/omeetingbar-rs ~/.config/omarchy/plugins/io.github.lucarlig.omeetingbar
-cd ~/.config/omarchy/plugins/io.github.lucarlig.omeetingbar
-./install.sh
+omarchy plugin add https://github.com/lucarlig/omeetingbar-rs.git
+~/.config/omarchy/plugins/io.github.lucarlig.omeetingbar/install.sh
 ```
+
+`install.sh` builds the program from the source in this repository with `cargo`, puts it on the bar, links it
+to `~/.local/bin/omeetingbar`, and creates `~/.config/omarchy/omeetingbar.json` if there is none. It
+needs no root rights and changes nothing else.
 
 Coming from the original: run `omarchy plugin disable io.github.disy-mk.omeetingbar` first. Your
 `~/.config/omarchy/omeetingbar.json` keeps working, and `"backend": "eds"` now means `"google"`.
@@ -44,7 +47,8 @@ Calendar UIDs in `calendars_exclude` were Evolution's own; use the calendar's na
 calendar ID instead.
 
 To update, run `git pull && ./install.sh && omarchy restart shell` in the plugin folder. To
-remove it, run `./install.sh --uninstall`.
+remove it, run `./install.sh --uninstall` there, then
+`omarchy plugin remove io.github.lucarlig.omeetingbar`. Your settings file stays.
 
 ## Google login
 

@@ -1,6 +1,7 @@
 import QtQuick
 import Quickshell
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "Days.js" as Days
 import "Providers.js" as Providers
@@ -109,17 +110,17 @@ Item {
 
   // ---- Palette. Content colour comes from the bar, the card surface from
   //      Color.popups.* (KeyboardPanel paints that itself).
-  readonly property color fg: bar ? bar.foreground : Color.foreground
+  readonly property color fg: bar ? bar.foreground : Commons.Color.foreground
   readonly property string fontFamily: bar && String(bar.fontFamily) !== "" ? bar.fontFamily : Style.font.family
   readonly property color mutedFg: Qt.darker(fg, 1.4)
   readonly property color metaFg: Qt.darker(fg, 1.5)
   readonly property color faintFg: Qt.darker(fg, 1.9)
-  readonly property color hoverFill: Style.hoverFillFor(fg, Color.accent)
-  readonly property color currentFill: Style.selectedFillFor(fg, Color.accent)
+  readonly property color hoverFill: Style.hoverFillFor(fg, Commons.Color.accent)
+  readonly property color currentFill: Style.selectedFillFor(fg, Commons.Color.accent)
   readonly property color trackFill: Qt.rgba(fg.r, fg.g, fg.b, 0.12)
   // The now-marker is theme chrome, not one of the plugin's two signal
   // colours — those keep meaning "meeting state" and nothing else.
-  readonly property color nowColor: Style.selectedStateColor(fg, Color.accent)
+  readonly property color nowColor: Style.selectedStateColor(fg, Commons.Color.accent)
 
   // ---- Glyphs. Every codepoint verified present in
   //      /usr/share/fonts/TTF/JetBrainsMonoNerdFont-Regular.ttf.
@@ -132,7 +133,7 @@ Item {
   readonly property string glyphVideo: "󰕧"                    // md-video U+F0567
   // Provider marks and brand colours live in Providers.js, shared with Alert.qml.
   // The card surface they have to stand out against:
-  readonly property color surfaceBg: Color.popups.background
+  readonly property color surfaceBg: Commons.Color.popups.background
 
   // ---- Time. A day starts at its first local instant (Days.dayStart, the
   //      fetcher's _local_epoch), never at midnight + n * 86400: Europe/Berlin
@@ -900,7 +901,7 @@ Item {
                   visible: fraction > 0.001 && fraction < 0.999
                   width: Math.max(1, Style.space(2))
                   height: lanes.height
-                  color: Color.popups.background
+                  color: Commons.Color.popups.background
                   x: Math.round(lanes.width * fraction - width / 2)
                 }
               }

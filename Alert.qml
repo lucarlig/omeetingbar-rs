@@ -3,6 +3,7 @@ import Quickshell.Hyprland
 import Quickshell.Wayland
 import QtQuick
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "Days.js" as Days
 import "Providers.js" as Providers
@@ -108,8 +109,8 @@ Item {
   //
   // Opaque on purpose: `Color.background` is the foundational theme color and
   // always fully opaque, which is what makes this a blanking alert.
-  readonly property color surfaceColor: Util.alpha(Color.background, 1.0)
-  readonly property color textColor: Color.notifications.text
+  readonly property color surfaceColor: Util.alpha(Commons.Color.background, 1.0)
+  readonly property color textColor: Commons.Color.notifications.text
   // The countdown and the glyph carry the state: orange once it is running,
   // turquoise while it is still ahead. Deliberately not a theme token — these
   // two colours are the plugin's own signal and are set in omeetingbar.json.
@@ -117,13 +118,13 @@ Item {
   readonly property color mutedColor: Util.alpha(root.textColor, 0.62)
   readonly property color dimColor: Util.alpha(root.textColor, 0.48)
   readonly property color trackColor: Util.alpha(root.textColor, 0.14)
-  readonly property color progressColor: Color.notifications.countdown
+  readonly property color progressColor: Commons.Color.notifications.countdown
 
   readonly property int frameWidth: Math.max(1, Style.space(4))
   // The frame is a functional alert cue, not decoration, so its width is
   // forced uniform while the theme still owns the color/gradient.
   readonly property var frameSpec: Border.withWidth(
-    Border.surfaceSpec("notifications", "border", Color.notifications.border, root.frameWidth),
+    Border.surfaceSpec("notifications", "border", Commons.Color.notifications.border, root.frameWidth),
     root.frameWidth)
 
   // ---------------------------------------------------------- type scale
@@ -526,14 +527,14 @@ Item {
         radius: Style.cornerRadius
         color: "transparent"
         border.width: Math.max(1, Style.space(1))
-        border.color: Color.accent
+        border.color: Commons.Color.accent
 
         Text {
           id: badgeLabel
           textFormat: Text.PlainText
           anchors.centerIn: parent
           text: "TEST"
-          color: Color.accent
+          color: Commons.Color.accent
           font.family: Style.font.family
           font.pixelSize: root.badgeSize
           font.letterSpacing: Math.max(1, Style.space(2))

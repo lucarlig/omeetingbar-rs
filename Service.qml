@@ -28,7 +28,7 @@ Item {
   // 6.11 offers no way to clear (Qt.clearComponentCache does not exist), so the
   // old code runs on until `omarchy restart shell` while root.manifest already
   // names the installed version. Only this constant says which code is running.
-  readonly property string codeVersion: "2.0.0"
+  readonly property string codeVersion: "2.0.1"
   // Handed to every fetch. The fetcher is read from disk on every run, so after
   // an update it is already the new code while this service may still be the
   // old one; OMEETINGBAR_SERVICE tells it which service started it (one before
