@@ -19,6 +19,7 @@ pub const COPY_FILE: &str = "agenda.json";
 const DAYS: u64 = 42;
 /// How long an answer is given again without asking Google.
 const FRESH_SECONDS: i64 = 300;
+const MAX_COPIES: usize = 6;
 
 pub fn run(args: &[String], now: i64) -> ExitCode {
     let first = args.first().and_then(|date| date.parse::<NaiveDate>().ok());
@@ -28,29 +29,40 @@ pub fn run(args: &[String], now: i64) -> ExitCode {
         return ExitCode::from(2);
     };
     let path = cache::runtime_dir().join(COPY_FILE);
-    let copy = Some(cache::load(&path)).filter(|copy| copy["first"] == first.to_string());
-    let is_fresh = |copy: &Value| {
-        copy["read_at"].as_i64().is_some_and(|read_at| (0..FRESH_SECONDS).contains(&(now - read_at)))
-    };
-    let answer = match copy {
-        Some(copy) if !force && is_fresh(&copy) => copy["answer"].clone(),
-        copy => {
-            let window = (midnight(first), midnight(first + Days::new(DAYS)));
-            let answer = to_answer(google::fetch(&BTreeSet::new(), window), first);
-            if answer["status"] == "unavailable" {
-                // The last answer is better than none.
-                copy.map_or(answer, |copy| json!({"status": "partial", "days": copy["answer"]["days"]}))
-            } else {
-                let _ = cache::write(
-                    &path,
-                    &json!({"first": first.to_string(), "read_at": now, "answer": answer}),
-                );
-                answer
-            }
+    let mut copies = cache::load(&path);
+    let copy = copies[first.to_string()].take();
+    let is_fresh =
+        copy["read_at"].as_i64().is_some_and(|read_at| (0..FRESH_SECONDS).contains(&(now - read_at)));
+    let answer = if is_fresh && !force {
+        copy["answer"].clone()
+    } else {
+        let window = (midnight(first), midnight(first + Days::new(DAYS)));
+        let answer = to_answer(google::fetch(&BTreeSet::new(), window), first);
+        if answer["status"] != "unavailable" {
+            keep(&mut copies, first, now, &answer);
+            // Without the copy, the next look asks Google again.
+            let _ = cache::write(&path, &copies);
+            answer
+        } else if copy.is_object() {
+            // The last answer is better than none.
+            json!({"status": "partial", "days": copy["answer"]["days"]})
+        } else {
+            answer
         }
     };
     println!("{answer}");
     ExitCode::SUCCESS
+}
+
+/// Puts an answer into the copies, which hold the months asked for last.
+fn keep(copies: &mut Value, first: NaiveDate, now: i64, answer: &Value) {
+    copies[first.to_string()] = json!({"read_at": now, "answer": answer});
+    let Some(copies) = copies.as_object_mut() else { return };
+    while copies.len() > MAX_COPIES {
+        let read_at = |copy: &Value| copy["read_at"].as_i64().unwrap_or(0);
+        let oldest = copies.iter().min_by_key(|(_, copy)| read_at(copy)).map(|(first, _)| first.clone());
+        copies.remove(&oldest.unwrap_or_default());
+    }
 }
 
 fn to_answer(fetched: Result<Fetched, LoginError>, first: NaiveDate) -> Value {
@@ -156,5 +168,22 @@ mod tests {
         assert_eq!(status(Ok(lost())), "unavailable");
         let calendar = google::Calendar { uid: "a".into(), name: "A".into(), events: Vec::new() };
         assert_eq!(status(Ok(Fetched { calendars: vec![calendar], ..lost() })), "partial");
+    }
+
+    #[test]
+    fn the_months_seen_last_are_kept() {
+        let mut copies = json!({});
+        for (now, month) in [(10, 1), (20, 2), (30, 3), (40, 4), (50, 5), (60, 6), (70, 1), (80, 7)] {
+            keep(
+                &mut copies,
+                NaiveDate::from_ymd_opt(2026, month, 1).unwrap(),
+                now,
+                &json!({"month": month}),
+            );
+        }
+        let kept: Vec<&String> = copies.as_object().unwrap().keys().collect();
+        assert_eq!(kept.len(), MAX_COPIES);
+        assert!(!kept.contains(&&"2026-02-01".to_string()), "the oldest goes first");
+        assert_eq!(copies["2026-01-01"], json!({"read_at": 70, "answer": {"month": 1}}));
     }
 }
