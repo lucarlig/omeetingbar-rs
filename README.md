@@ -142,9 +142,9 @@ program at `~/.config/omarchy/teams-meeting/teams-meeting-handoff`, it gets the 
   only and gone after a reboot.
 - The program's own login is in `~/.local/state/omeetingbar/google.json`, readable by you only but
   not encrypted. `omeetingbar logout` revokes and deletes it.
-- With GNOME Online Accounts, GNOME keeps the login. This program keeps only the access token it gets from
-  there, for up to an hour, in the same directory in memory. That token can do whatever you allowed
-  GNOME, not only read calendars.
+- With GNOME Online Accounts, GNOME keeps the login in the GNOME Keyring. This program puts only the access
+  token it gets from there into the keyring, for up to an hour, in the part that is only in memory and gone
+  after you log out. That token can do whatever you allowed GNOME, not only read calendars.
 - Titles, links and feed addresses never appear in this program's error messages. A link is on a command
   line only while a meeting is being opened, and the browser launcher logs it then.
 - Requests go to Google and to your feeds, nowhere else.

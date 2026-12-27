@@ -14,6 +14,7 @@ mod http;
 mod ical;
 mod inject;
 mod join;
+mod keyring;
 mod lang;
 mod login;
 mod messages;

@@ -73,24 +73,25 @@ fn parse_list(answer: &Value) -> Vec<Listed> {
 /// Every calendar from `window.0` to `window.1`.
 pub fn fetch(excluded: &BTreeSet<String>, window: (i64, i64)) -> Result<Fetched, LoginError> {
     let started = Instant::now();
-    let is_kept = login::has_kept();
-    let fetched = fetch_once(excluded, window, started)?;
-    if fetched.sign_in && is_kept {
+    let agent = http::agent();
+    let access = login::access(&agent, false)?;
+    let fetched = fetch_with(&agent, access.tokens, excluded, window, started)?;
+    if fetched.sign_in && access.is_kept {
         // Google can end a token early. Only a new one tells whether the user
         // has to sign in.
-        login::forget_kept();
-        return fetch_once(excluded, window, started);
+        let access = login::access(&agent, true)?;
+        return fetch_with(&agent, access.tokens, excluded, window, started);
     }
     Ok(fetched)
 }
 
-fn fetch_once(
+fn fetch_with(
+    agent: &Agent,
+    tokens: Vec<Result<String, LoginError>>,
     excluded: &BTreeSet<String>,
     window: (i64, i64),
     started: Instant,
 ) -> Result<Fetched, LoginError> {
-    let agent = http::agent();
-    let tokens = login::tokens(&agent)?;
     if tokens.is_empty() {
         return Err(LoginError::NoAccount);
     }
@@ -102,7 +103,7 @@ fn fetch_once(
         let listed = token.and_then(|token| {
             let query = [("maxResults", "250"), ("fields", "items(id,summary,summaryOverride)")];
             let answer =
-                http::get_json(&agent, &format!("{API}/users/me/calendarList"), &query, &token, left());
+                http::get_json(agent, &format!("{API}/users/me/calendarList"), &query, &token, left());
             Ok((answer.map_err(refused)?, token))
         });
         let (list, token) = match listed {
@@ -127,7 +128,7 @@ fn fetch_once(
                 out.excluded += 1;
                 continue;
             }
-            match read_calendar(&agent, &token, &id, window, left()) {
+            match read_calendar(agent, &token, &id, window, left()) {
                 Ok(answer) => {
                     let events: Vec<Event> = answer["items"]
                         .as_array()

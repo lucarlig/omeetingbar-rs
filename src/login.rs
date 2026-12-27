@@ -26,7 +26,7 @@ use sha2::{Digest, Sha256};
 use ureq::Agent;
 use zbus::{OwnedObjectPath, OwnedVariant};
 
-use crate::{cache, config, http, msg};
+use crate::{cache, config, http, keyring, msg};
 
 const AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
@@ -55,25 +55,25 @@ pub fn place() -> &'static str {
     if has_own() { LOGIN_COMMAND } else { GOA_DIALOG }
 }
 
-/// One access token, or the reason there is none, for every account.
-pub fn tokens(agent: &Agent) -> Result<Vec<Result<String, LoginError>>, LoginError> {
+pub struct Access {
+    /// One token, or the reason there is none, for every account.
+    pub tokens: Vec<Result<String, LoginError>>,
+    /// From an earlier run.
+    pub is_kept: bool,
+}
+
+/// `renew`: Google refused the kept tokens.
+pub fn access(agent: &Agent, renew: bool) -> Result<Access, LoginError> {
     if has_own() {
-        return Ok(vec![own_token(agent)]);
+        return Ok(Access { tokens: vec![own_token(agent)], is_kept: false });
     }
-    goa_passes().map_err(|error| match goa_error(error) {
+    // The bar and the clock can ask at the same time: the second one waits here,
+    // and then finds the tokens of the first.
+    let _lock = cache::lock(&helper_file().with_extension("lock"));
+    zbus::block_on(goa_access(renew)).map_err(|error| match goa_error(error) {
         LoginError::Failed(_) => LoginError::Failed(msg!("goaDown", GOA_DIALOG)),
         error => error,
     })
-}
-
-/// Whether the next tokens are ones kept from an earlier run.
-pub fn has_kept() -> bool {
-    !has_own() && kept(&cache::load(&pass_file()), accounts_changed_at(), Utc::now().timestamp()).is_some()
-}
-
-/// Google refused a kept token: the next run gets a new one.
-pub fn forget_kept() {
-    let _ = fs::remove_file(pass_file());
 }
 
 // --- GNOME Online Accounts --------------------------------------------------
@@ -88,7 +88,8 @@ const GOA_IDENTITY: &str = "org.gnome.Identity";
 const GOA_ACCOUNT: &str = "org.gnome.OnlineAccounts.Account";
 const GOA_OAUTH2: &str = "org.gnome.OnlineAccounts.OAuth2Based";
 
-const PASS_FILE: &str = "goa.json";
+/// The processes this program started, never a token.
+const HELPER_FILE: &str = "goa.json";
 /// A token is not used up to its last second: a check takes a while.
 const MARGIN_SECONDS: i64 = 120;
 const LONGEST_SECONDS: i64 = 3600;
@@ -105,8 +106,8 @@ fn goa_error(error: zbus::Error) -> LoginError {
     }
 }
 
-fn pass_file() -> PathBuf {
-    cache::runtime_dir().join(PASS_FILE)
+fn helper_file() -> PathBuf {
+    cache::runtime_dir().join(HELPER_FILE)
 }
 
 /// Changes with every account that is added, removed or switched off in GNOME.
@@ -125,72 +126,58 @@ fn kept(saved: &Value, accounts: i64, now: i64) -> Option<Vec<String>> {
     tokens.iter().map(|token| token.as_str().map(str::to_string)).collect()
 }
 
-fn goa_passes() -> zbus::Result<Vec<Result<String, LoginError>>> {
-    let file = pass_file();
-    // The bar and the clock can ask at the same time: the second one waits here,
-    // and then finds the tokens of the first.
-    let _lock = cache::lock(&file.with_extension("lock"));
-    let (accounts, now) = (accounts_changed_at(), Utc::now().timestamp());
-    let saved = cache::load(&file);
-    if let Some(tokens) = kept(&saved, accounts, now) {
-        return Ok(tokens.into_iter().map(Ok).collect());
+async fn goa_access(renew: bool) -> zbus::Result<Access> {
+    let bus = zbus::connection::Builder::session().method_timeout(Duration::from_secs(10)).build().await?;
+    let accounts = accounts_changed_at();
+    if !renew {
+        let saved = keyring::load(&bus).await.unwrap_or_default();
+        if let Some(tokens) = kept(&saved, accounts, Utc::now().timestamp()) {
+            return Ok(Access { tokens: tokens.into_iter().map(Ok).collect(), is_kept: true });
+        }
     }
-    let Answer { passes, at, helpers } = zbus::block_on(with_helper(&file, &saved))?;
-    let until = passes.iter().map(|pass| pass.as_ref().map_or(0, |(_, left)| i64::from(*left))).min();
+    let passes = with_helper(&bus).await?;
+    let now = Utc::now().timestamp();
+    let left = passes.iter().map(|pass| pass.as_ref().map_or(0, |(_, left)| i64::from(*left))).min();
     let tokens: Vec<Result<String, LoginError>> =
         passes.into_iter().map(|pass| pass.map(|(token, _)| token)).collect();
     let good: Vec<&String> = tokens.iter().filter_map(|token| token.as_ref().ok()).collect();
-    match until {
-        // Without the copy, the next run asks the helper again.
-        Some(left) if good.len() == tokens.len() && left > MARGIN_SECONDS => {
-            let until = at + left.min(LONGEST_SECONDS) - MARGIN_SECONDS;
-            let _ = cache::write(
-                &file,
-                &json!({"accounts": accounts, "until": until, "tokens": good, "helpers": helpers}),
-            );
-        }
-        _ => {
-            let _ = cache::write(&file, &json!({"helpers": helpers}));
-        }
+    if let Some(left) = left.filter(|left| *left > MARGIN_SECONDS && good.len() == tokens.len()) {
+        let until = now + left.min(LONGEST_SECONDS) - MARGIN_SECONDS;
+        let pass = json!({"accounts": accounts, "until": until, "tokens": good});
+        // Without it, the next run asks the helper again.
+        let _ = keyring::store(&bus, &pass).await;
     }
-    Ok(tokens)
+    Ok(Access { tokens, is_kept: false })
 }
 
 type Pass = Result<(String, i32), LoginError>;
 
-struct Answer {
-    passes: Vec<Pass>,
-    at: i64,
-    /// The processes that were told to end.
-    helpers: Vec<u32>,
-}
-
 /// Asks the helper, and ends it if nobody had it running before.
-async fn with_helper(file: &Path, saved: &Value) -> zbus::Result<Answer> {
-    let bus = zbus::connection::Builder::session().method_timeout(Duration::from_secs(10)).build().await?;
+async fn with_helper(bus: &zbus::Connection) -> zbus::Result<Vec<Pass>> {
+    let file = helper_file();
     // One from a run that was cut short is this program's as well.
+    let saved = cache::load(&file);
     let left_over = |pid: u32| saved["helpers"].as_array().is_some_and(|pids| pids.contains(&json!(pid)));
-    let is_ours = async |name| owner(&bus, name).await.is_none_or(left_over);
+    let is_ours = async |name| owner(bus, name).await.is_none_or(left_over);
     let mut ours = Vec::new();
     if is_ours(GOA).await {
         // This order: the second process asks the first at its start, which would
         // bring it back.
         ours = if is_ours(GOA_IDENTITY).await { vec![GOA_IDENTITY, GOA] } else { vec![GOA] };
-        call_bus::<u32>(&bus, "StartServiceByName", &(GOA, 0_u32)).await?;
+        call_bus::<u32>(bus, "StartServiceByName", &(GOA, 0_u32)).await?;
         // The helper does not wait for its second process, which can take longer
         // to start than the answers below.
-        let _ = call_bus::<u32>(&bus, "StartServiceByName", &(GOA_IDENTITY, 0_u32)).await;
+        let _ = call_bus::<u32>(bus, "StartServiceByName", &(GOA_IDENTITY, 0_u32)).await;
     }
-    let helpers = owners(&bus, &ours).await;
-    let _ = cache::write(file, &json!({"helpers": helpers}));
-    let passes = goa_tokens(&bus).await;
-    let now = Utc::now().timestamp();
-    for pid in &helpers {
-        if let Some(pid) = i32::try_from(*pid).ok().and_then(Pid::from_raw) {
+    let helpers = owners(bus, &ours).await;
+    let _ = cache::write(&file, &json!({"helpers": helpers}));
+    let passes = goa_tokens(bus).await;
+    for pid in helpers {
+        if let Some(pid) = i32::try_from(pid).ok().and_then(Pid::from_raw) {
             let _ = kill_process(pid, Signal::TERM);
         }
     }
-    Ok(Answer { passes: passes?, at: now, helpers })
+    passes
 }
 
 async fn call_bus<T>(
@@ -475,7 +462,7 @@ pub fn logout() -> Result<(), String> {
 
 /// The calendars of the login before must not be shown under the next one.
 fn forget_calendars() {
-    for copy in [crate::google::STATE_FILE, crate::agenda::COPY_FILE, PASS_FILE] {
+    for copy in [crate::google::STATE_FILE, crate::agenda::COPY_FILE] {
         let _ = fs::remove_file(cache::runtime_dir().join(copy));
     }
 }
