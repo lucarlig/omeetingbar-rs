@@ -2,7 +2,7 @@
 
 use std::env;
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process;
@@ -22,6 +22,15 @@ pub fn runtime_dir() -> PathBuf {
 pub fn load(path: &Path) -> Value {
     let read = fs::read(path).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok());
     read.filter(Value::is_object).unwrap_or_else(|| json!({}))
+}
+
+/// The same, and an empty one for a file with more bytes than that.
+pub fn load_up_to(path: &Path, limit: u64) -> Value {
+    let mut bytes = Vec::new();
+    let read = File::open(path).and_then(|file| file.take(limit + 1).read_to_end(&mut bytes));
+    let is_whole = read.is_ok_and(|length| length as u64 <= limit);
+    let value = is_whole.then(|| serde_json::from_slice(&bytes).ok()).flatten();
+    value.filter(Value::is_object).unwrap_or_else(|| json!({}))
 }
 
 /// Holds others off until it is dropped.
@@ -60,4 +69,21 @@ pub fn write(path: &Path, value: &Value) -> io::Result<()> {
         let _ = fs::remove_file(&temporary);
     }
     written
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_that_is_too_large_counts_as_none() {
+        let path = env::temp_dir().join(format!("omeetingbar-cache-{}", process::id()));
+        fs::write(&path, r#"{"a":1}"#).unwrap();
+        assert_eq!(load_up_to(&path, 7), json!({"a": 1}));
+        assert_eq!(load_up_to(&path, 6), json!({}));
+        fs::write(&path, "[1]").unwrap();
+        assert_eq!(load_up_to(&path, 7), json!({}));
+        fs::remove_file(&path).unwrap();
+        assert_eq!(load_up_to(&path, 7), json!({}));
+    }
 }

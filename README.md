@@ -39,7 +39,8 @@ omarchy plugin add https://github.com/lucarlig/omeetingbar-rs.git
 
 `install.sh` builds the program from the source in this repository with `cargo`, puts it on the bar, links it
 to `~/.local/bin/omeetingbar`, and creates `~/.config/omarchy/omeetingbar.json` if there is none. It
-needs no root rights and changes nothing else.
+needs no root rights and changes nothing else. A `~/.local/bin/omeetingbar` that is not from this
+plugin is left alone: the script stops before it changes anything.
 
 Coming from the original: run `omarchy plugin disable io.github.disy-mk.omeetingbar` first. Your
 `~/.config/omarchy/omeetingbar.json` keeps working, and `"backend": "eds"` now means `"google"`.
@@ -135,6 +136,8 @@ program at `~/.config/omarchy/teams-meeting/teams-meeting-handoff`, it gets the 
 - After a reboot the agenda is empty until the first check reaches the network. The local copy is
   kept in memory only.
 - Outlook and Teams meetings reach the bar through iCal or Google only.
+- `omeetingbar agenda` gives at most 50 entries a day and 256 KB in all. When it leaves some out, the
+  status is `partial`.
 
 ## Privacy
 

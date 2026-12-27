@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.lucarlig.omeetingbar",
   "name": "OMeetingBar Rust",
-  "version": "2.2.0",
+  "version": "2.2.1",
   "author": "lucarlig",
   "license": "MIT",
   "homepage": "https://github.com/lucarlig/omeetingbar-rs",

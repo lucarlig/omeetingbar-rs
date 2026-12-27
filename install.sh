@@ -23,6 +23,12 @@ plugin_enabled() {
   omarchy plugin list --json | jq -e --arg id "$1" 'any(.[]; .id == $id and .enabled)' >/dev/null
 }
 
+# Nothing there, or a link that this script made.
+link_is_free() {
+  [[ -L $link ]] || { [[ ! -e $link ]]; return; }
+  [[ $(readlink -- "$link") == */"$id"/bin/omeetingbar ]]
+}
+
 [[ ${here##*/} == "$id" ]] || fail "clone the repository into ~/.config/omarchy/plugins/$id"
 
 case "${1:-}" in
@@ -39,7 +45,11 @@ case "${1:-}" in
   *) fail "unknown option: $1" ;;
 esac
 
+# Everything that can say no comes before the first change.
 command -v cargo >/dev/null || fail "Rust is missing. Install it with: omarchy pkg add rust"
+plugin_enabled "$original" && fail "the original OMeetingBar is still on. Both use the same names, so switch it off first:
+    omarchy plugin disable $original && ./install.sh"
+link_is_free || fail "$link is not from this plugin. Move it away first."
 
 # Built outside the plugin folder: the shell reloads the plugin whenever a file
 # in here changes.
@@ -54,14 +64,9 @@ mv -- "$here/bin/omeetingbar.new" "$here/bin/omeetingbar"
 omarchy plugin validate "$here"
 [[ -e $config ]] || install -Dm600 "$here/config.example.json" "$config"
 mkdir -p "${link%/*}"
+# Again, as the build took a while.
+link_is_free || fail "$link is not from this plugin. Move it away first."
 ln -sfn "$here/bin/omeetingbar" "$link"
-
-if plugin_enabled "$original"; then
-  echo
-  echo "The original OMeetingBar is still on. Both use the same names, so switch it off first:"
-  echo "    omarchy plugin disable $original && ./install.sh"
-  exit 1
-fi
 
 omarchy-shell shell rescanPlugins
 for _ in {1..50}; do
