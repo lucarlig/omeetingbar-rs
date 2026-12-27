@@ -43,7 +43,10 @@ command -v cargo >/dev/null || fail "Rust is missing. Install it with: omarchy p
 
 # Built outside the plugin folder: the shell reloads the plugin whenever a file
 # in here changes.
-CARGO_TARGET_DIR="$cache/target" cargo build --release --locked --manifest-path "$here/Cargo.toml"
+# The fixed address saves about 1.5 MB per run: a relocatable program rewrites its
+# time zone tables at every start.
+CARGO_TARGET_DIR="$cache/target" cargo rustc --release --locked --bin omeetingbar \
+  --manifest-path "$here/Cargo.toml" -- -C relocation-model=static
 mkdir -p "$here/bin"
 install -m755 "$cache/target/release/omeetingbar" "$here/bin/omeetingbar.new"
 mv -- "$here/bin/omeetingbar.new" "$here/bin/omeetingbar"

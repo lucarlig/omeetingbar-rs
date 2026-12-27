@@ -16,9 +16,11 @@ Measured on one laptop (Apple M1 Pro, Arch Linux ARM) with one Google account an
 | | Original 1.5.0 | This version |
 |---|---|---|
 | Calendar services that stay running | about 85 MB | 0 MB with its own login, about 20 MB with GNOME Online Accounts |
-| Peak of one calendar check | 74 MB | 13 MB |
+| Peak of one calendar check | 76 MB | 7 MB, or 8 MB when it also asks Google |
+| Private memory in that peak | 40 MB | 1.7 MB, or 2.7 MB |
 
-A check runs once a minute and ends after about a second. The bar entry, the popup and the alert
+A check runs once a minute and ends after a second or two. The rest of its peak is the program file and
+shared system libraries, which Linux can drop when it needs the memory. The bar entry, the popup and the alert
 are still QML, because the Omarchy shell only loads QML. They run inside the shell.
 
 ## Setup

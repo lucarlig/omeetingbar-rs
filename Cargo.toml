@@ -19,7 +19,7 @@ ureq = { version = "3", features = ["platform-verifier"] }
 zbus = { version = "6", default-features = false, features = ["default-rt"] }
 
 [profile.release]
-opt-level = "s"
+opt-level = "z"
 lto = true
 codegen-units = 1
 strip = true
