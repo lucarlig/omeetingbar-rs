@@ -24,7 +24,10 @@ fail() {
 }
 
 plugin_enabled() {
-  omarchy plugin list --json | jq -e --arg id "$1" 'any(.[]; .id == $id and .enabled)' >/dev/null
+  local answer
+  answer=$(omarchy plugin list --json | jq --arg id "$1" 'any(.[]; .id == $id and .enabled)') &&
+    [[ -n $answer ]] || fail "cannot read Omarchy's list of plugins"
+  [[ $answer == true ]]
 }
 
 # Nothing there, or a link that this script made.
@@ -33,17 +36,20 @@ link_is_free() {
   [[ $(readlink -- "$link") == */"$id"/bin/omeetingbar ]]
 }
 
-# The program that GitHub built from the source of this version.
+# The program that GitHub built from the source of this version. Files of a release
+# can be replaced, so only one with the checksum in this repository is installed.
 download() {
-  local version
+  local version file
   version=$(jq -r .version "$here/manifest.json")
+  file=omeetingbar-$(uname -m)
   files=$(mktemp -d)
   trap 'rm -rf -- "$files"' EXIT
-  curl -fsSL --fail-early --proto '=https' --output-dir "$files" --remote-name-all \
-    "https://github.com/lucarlig/omeetingbar-rs/releases/download/v$version/{omeetingbar-$(uname -m),SHA256SUMS}" ||
+  curl -fsSL --proto '=https' --output "$files/$file" \
+    "https://github.com/lucarlig/omeetingbar-rs/releases/download/v$version/$file" ||
     fail "cannot download version $version for $(uname -m). To build it here instead: ./install.sh --build"
-  (cd "$files" && sha256sum --check --strict --quiet --ignore-missing SHA256SUMS) || fail "the download is damaged"
-  install -Dm755 "$files/omeetingbar-$(uname -m)" "$here/bin/omeetingbar.new"
+  (cd "$files" && sha256sum --check --strict --quiet --ignore-missing "$here/program.sha256") ||
+    fail "the download does not have the checksum in program.sha256, so it was not installed"
+  install -Dm755 "$files/$file" "$here/bin/omeetingbar.new"
   mv -- "$here/bin/omeetingbar.new" "$here/bin/omeetingbar"
 }
 
@@ -67,22 +73,17 @@ case "$mode" in
     echo "To delete the plugin:    omarchy plugin remove $id"
     exit 0
     ;;
-  --program)
-    download
-    finish
-    exit 0
-    ;;
-  "" | --build) ;;
+  "" | --build | --program) ;;
   *) fail "unknown option: $mode" ;;
 esac
 
 # Everything that can say no comes before the first change.
-[[ -z $mode ]] || command -v cargo >/dev/null || fail "Rust is missing"
-plugin_enabled "$original" && fail "the original OMeetingBar is still on. Both use the same names, so switch it off first:
-    omarchy plugin disable $original && ./install.sh"
-link_is_free || fail "$link is not from this plugin. Move it away first."
+[[ $mode != --build ]] || command -v cargo >/dev/null || fail "Rust is missing"
+# Both variants use the same files. Short, for a notification shows two lines.
+plugin_enabled "$original" && fail "the original is still on. Run: omarchy plugin disable $original"
+[[ $mode == --program ]] || link_is_free || fail "$link is not from this plugin. Move it away first."
 
-if [[ -z $mode ]]; then
+if [[ $mode != --build ]]; then
   download
 else
   # Built outside the plugin folder: the shell reloads the plugin whenever a file
@@ -92,8 +93,9 @@ else
   mv -- "$here/bin/omeetingbar.new" "$here/bin/omeetingbar"
 fi
 
-omarchy plugin validate "$here"
+[[ $mode == --program ]] || omarchy plugin validate "$here"
 finish
+[[ $mode != --program ]] || exit 0
 
 omarchy-shell shell rescanPlugins
 for _ in {1..50}; do

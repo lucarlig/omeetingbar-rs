@@ -47,8 +47,10 @@ Calendar UIDs in `calendars_exclude` were Evolution's own; use the calendar's na
 calendar ID instead.
 
 GitHub builds the program from the source of each version, for x86_64 and ARM computers
-([releases](https://github.com/lucarlig/omeetingbar-rs/releases)). "Set up" checks the download
-against the release's checksums. To see for yourself which commit a file was built from:
+([releases](https://github.com/lucarlig/omeetingbar-rs/releases)). "Set up" installs a download only
+if it has the checksum in [program.sha256](program.sha256), which is part of this repository. A file
+that is replaced in the release later is refused. To see for yourself which commit a file was built
+from:
 
 ```bash
 gh attestation verify bin/omeetingbar --repo lucarlig/omeetingbar-rs
@@ -95,6 +97,10 @@ Outlook and others offer a private iCal link:
 
 `include_google_calendar` adds the Google account to the feeds. A meeting that is in both shows
 once. Feeds do not say whether you declined a meeting.
+
+A feed can ask for endless work, such as a meeting that repeats every second for a thousand years. A
+series or time zone that takes too much is left out, and the bar's tooltip says that the feed was
+read in part only.
 
 ## Settings
 
@@ -174,8 +180,16 @@ cargo run -- fetch --backend demo --print
 `tests/fixtures/original.json` holds the answers of the Python original to invented input: 445
 calendars, 225 join links and 100 config files. The tests hold the Rust code to them.
 
-GitHub runs the same checks on every push. To release, set the version in `manifest.json`,
-`Cargo.toml` and `Service.qml`, then push the tag `v` and that version: GitHub builds the files and publishes them.
+GitHub runs the same checks on every push. To release:
+
+1. Set the version in `manifest.json`, `Cargo.toml` and `Service.qml`, commit, and push only the tag
+   `v` and that version. GitHub builds the files and publishes them.
+2. Put their checksums in the repository, commit, and push `main`. GitHub checks that they belong to
+   files built from the tag.
+
+   ```bash
+   curl -fsSL https://github.com/lucarlig/omeetingbar-rs/releases/download/v2.3.1/SHA256SUMS > program.sha256
+   ```
 
 ## License
 
