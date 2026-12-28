@@ -5,6 +5,43 @@ use jiff::civil::{Date, DateTime, Weekday};
 use jiff::{SignedDuration, Span, ToSpan};
 use std::ops::RangeInclusive;
 
+/// Counts the work that rules ask for, in steps of about 10 ns. It has to end
+/// somewhere: "every second since the year 1" takes a feed 40 characters.
+pub struct Budget {
+    /// For one series.
+    each: u32,
+    left: u32,
+    /// For all of them.
+    total: u32,
+    is_over: bool,
+}
+
+/// To look at a day takes one step. To find its week, where a turn begins, or one
+/// of the turn's times takes this many.
+const LONG_STEP: u32 = 10;
+
+impl Budget {
+    pub fn new(each: u32, total: u32) -> Self {
+        Budget { each, left: each, total, is_over: false }
+    }
+
+    pub fn next_series(&mut self) {
+        (self.left, self.is_over) = (self.each, false);
+    }
+
+    /// True when the series needs more than there is.
+    pub fn is_over(&self) -> bool {
+        self.is_over
+    }
+
+    fn spend(&mut self, steps: u32) -> Option<()> {
+        let left = self.left.checked_sub(steps).zip(self.total.checked_sub(steps));
+        self.is_over = left.is_none();
+        (self.left, self.total) = left?;
+        Some(())
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum Every {
     Second,
@@ -24,13 +61,13 @@ pub struct Rule {
     /// The end as written: in UTC or not depends on the meeting.
     pub until: Option<DateTime>,
     week_start: Weekday,
-    // Numbers below zero count from the end.
+    // Every list is sorted. Numbers below zero count from the end.
     months: Vec<i64>,
     weeks: Vec<i64>,
     year_days: Vec<i64>,
     month_days: Vec<i64>,
     /// 0 for every such day, 2 for the second one of the month or year.
-    weekdays: Vec<(i64, Weekday)>,
+    weekdays: Vec<(i64, i8)>,
     hours: Vec<i64>,
     minutes: Vec<i64>,
     seconds: Vec<i64>,
@@ -81,23 +118,37 @@ impl Rule {
             }
         }
         rule.every = every?;
+        if rule.every < Every::Month {
+            // Only a month or a year has a second Monday.
+            rule.weekdays.iter_mut().for_each(|(nth, _)| *nth = 0);
+        }
+        rule.weekdays = sorted(rule.weekdays);
         Some(rule)
     }
 
-    /// The rule's times from `low` to `high`. They are on the wall clock, so a
-    /// meeting stays at its hour when clocks change.
-    pub fn expand(&self, start: DateTime, low: DateTime, high: DateTime) -> Vec<DateTime> {
+    /// The rule's times from `low` to `high`, or None when the budget is too small.
+    /// They are on the wall clock, so a meeting stays at its hour when clocks
+    /// change.
+    pub fn expand(
+        &self,
+        start: DateTime,
+        low: DateTime,
+        high: DateTime,
+        budget: &mut Budget,
+    ) -> Option<Vec<DateTime>> {
         let rule = self.filled_in(start);
         let mut found = Vec::new();
         let mut left = self.count.unwrap_or(i64::MAX);
         for turn in rule.first_turn(start, low).. {
+            budget.spend(LONG_STEP)?;
             let Some(first) = rule.turn(start, turn).filter(|first| *first <= high) else { break };
-            for time in rule.times(first) {
+            for time in rule.times(first, low, budget)? {
+                budget.spend(LONG_STEP)?;
                 if time < start {
                     continue;
                 }
                 if time > high || left == 0 {
-                    return found;
+                    return Some(found);
                 }
                 left -= 1;
                 if time >= low {
@@ -105,7 +156,7 @@ impl Rule {
                 }
             }
         }
-        found
+        Some(found)
     }
 
     /// What the rule leaves open is as in the first meeting.
@@ -119,7 +170,7 @@ impl Rule {
                     rule.month_days.push(start.day().into());
                 }
                 Every::Year | Every::Month => rule.month_days.push(start.day().into()),
-                Every::Week => rule.weekdays.push((0, start.weekday())),
+                Every::Week => rule.weekdays.push((0, start.weekday().to_monday_zero_offset())),
                 _ => {}
             }
         }
@@ -176,82 +227,88 @@ impl Rule {
         first.checked_add(step).ok()
     }
 
-    /// The times of the turn that begins at `first`, in order.
-    fn times(&self, first: DateTime) -> Vec<DateTime> {
+    /// The times of the turn that begins at `first`, in order. Days before `low`
+    /// are left out where nothing depends on them.
+    fn times(
+        &self,
+        first: DateTime,
+        low: DateTime,
+        budget: &mut Budget,
+    ) -> Option<impl Iterator<Item = DateTime> + use<>> {
         let date = first.date();
-        let days = match self.every {
-            Every::Year => date.days_in_year(),
-            Every::Month => date.days_in_month().into(),
-            Every::Week => i16::from(7 - date.weekday().since(self.week_start)),
-            _ => 1,
+        let last = match self.every {
+            Every::Year => date.last_of_year(),
+            Every::Month => date.last_of_month(),
+            Every::Week => date.saturating_add((6 - date.weekday().since(self.week_start)).days()),
+            _ => date,
         };
-        let days: Vec<Date> =
-            date.series(1.day()).take(days.unsigned_abs().into()).filter(|day| self.has_day(*day)).collect();
-        if days.is_empty() {
-            return Vec::new();
+        let counts_all = self.count.is_some() || !self.positions.is_empty();
+        let mut next = Some(if counts_all { date } else { date.max(low.date()) });
+        let mut days = Vec::new();
+        while let Some(day) = next.filter(|day| *day <= last) {
+            budget.spend(if self.weeks.is_empty() { 1 } else { LONG_STEP })?;
+            let is_in_month = self.months.is_empty() || holds(&self.months, &day.month().into());
+            if is_in_month && self.has_day(day) {
+                days.push(day);
+            }
+            next = if is_in_month { day } else { day.last_of_month() }.tomorrow().ok();
         }
+
         // A turn shorter than a day has its own hour, one shorter than an hour
         // its own minute.
         let of = |by: &[i64], unit: Every, own: i8| {
-            let own = i64::from(own);
-            let mut values = if self.every > unit {
+            if self.every > unit {
                 by.to_vec()
-            } else if by.is_empty() || by.contains(&own) {
-                vec![own]
+            } else if by.is_empty() || holds(by, &own.into()) {
+                vec![own.into()]
             } else {
                 Vec::new()
-            };
-            values.sort_unstable();
-            values.dedup();
-            values
+            }
         };
         let hours = of(&self.hours, Every::Hour, first.hour());
         let minutes = of(&self.minutes, Every::Minute, first.minute());
         let seconds = of(&self.seconds, Every::Second, first.second());
-        let mut times = Vec::new();
-        for day in days {
-            let day = day.at(0, 0, 0, 0);
-            for hour in &hours {
-                for minute in &minutes {
-                    for second in &seconds {
-                        let passed = SignedDuration::from_secs(hour * 3600 + minute * 60 + second);
-                        times.push(day.saturating_add(passed));
-                    }
-                }
-            }
-        }
-        if self.positions.is_empty() {
-            return times;
-        }
-        let picked = |index: usize| has(&self.positions, index, times.len());
-        (0..times.len()).filter(|index| picked(index + 1)).map(|index| times[index]).collect()
+
+        // A year can have 31 million times, so each is made when its turn comes.
+        let count = days.len() * hours.len() * minutes.len() * seconds.len();
+        let picked = self.positions.iter().filter_map(|position| {
+            let place = usize::try_from(position.unsigned_abs()).ok()?;
+            if *position < 0 { count.checked_sub(place) } else { Some(place - 1) }
+        });
+        let picked = sorted(picked.filter(|index| *index < count).collect());
+        let all = if self.positions.is_empty() { 0..count } else { 0..0 };
+        Some(all.chain(picked).map(move |index| {
+            let (index, second) = (index / seconds.len(), seconds[index % seconds.len()]);
+            let (index, minute) = (index / minutes.len(), minutes[index % minutes.len()]);
+            let (day, hour) = (days[index / hours.len()], hours[index % hours.len()]);
+            let passed = SignedDuration::from_secs(hour * 3600 + minute * 60 + second);
+            day.at(0, 0, 0, 0).saturating_add(passed)
+        }))
     }
 
+    /// Whether a day in one of the rule's months fits the rest of the rule.
     fn has_day(&self, day: Date) -> bool {
         let of_year = [day.day_of_year(), day.days_in_year()].map(i16::unsigned_abs);
         let of_month = [day.day(), day.days_in_month()].map(|n| u16::from(n.unsigned_abs()));
-        let is_any =
-            |by: &[i64], [number, count]: [u16; 2]| by.is_empty() || has(by, number.into(), count.into());
-        (self.months.is_empty() || self.months.contains(&day.month().into()))
-            && is_any(&self.year_days, of_year)
+        let is_any = |by: &[i64], [number, count]: [u16; 2]| {
+            let (number, count) = (i64::from(number), i64::from(count));
+            by.is_empty() || holds(by, &number) || holds(by, &(number - count - 1))
+        };
+        // The second Monday is the one with the 2nd group of 7 days.
+        let weekday = day.weekday().to_monday_zero_offset();
+        let is_nth = |[number, count]: [u16; 2]| {
+            let from_start = i64::from((number - 1) / 7 + 1);
+            let from_end = -i64::from((count - number) / 7 + 1);
+            [0, from_start, from_end].iter().any(|nth| holds(&self.weekdays, &(*nth, weekday)))
+        };
+        is_any(&self.year_days, of_year)
             && is_any(&self.month_days, of_month)
             && (self.weeks.is_empty() || is_any(&self.weeks, self.week(day)))
             && (self.weekdays.is_empty()
-                || self.weekdays.iter().any(|(nth, weekday)| {
-                    // The second Monday is the one with the 2nd group of 7 days.
-                    let is_nth = |[number, count]: [u16; 2]| {
-                        *nth == i64::from((number - 1) / 7 + 1)
-                            || *nth == -i64::from((count - number) / 7 + 1)
-                    };
-                    *weekday == day.weekday()
-                        && match self.every {
-                            _ if *nth == 0 => true,
-                            Every::Month => is_nth(of_month),
-                            Every::Year if !self.months.is_empty() => is_nth(of_month),
-                            Every::Year => is_nth(of_year),
-                            _ => true,
-                        }
-                }))
+                || match self.every {
+                    Every::Year if self.months.is_empty() => is_nth(of_year),
+                    _ => is_nth(of_month),
+                })
     }
 
     /// The number of the day's week, and how many its year has. A week belongs to
@@ -282,10 +339,14 @@ impl Every {
     }
 }
 
-/// True for the number, from 1 to `count`, or for what it is from the end.
-fn has(by: &[i64], number: usize, count: usize) -> bool {
-    let as_number = |n: usize| i64::try_from(n).unwrap_or(i64::MAX);
-    by.contains(&as_number(number)) || by.contains(&(as_number(number) - as_number(count) - 1))
+fn sorted<T: Ord>(mut list: Vec<T>) -> Vec<T> {
+    list.sort_unstable();
+    list.dedup();
+    list
+}
+
+fn holds<T: Ord>(sorted: &[T], wanted: &T) -> bool {
+    sorted.binary_search(wanted).is_ok()
 }
 
 fn frequency(text: &str) -> Option<Every> {
@@ -307,15 +368,16 @@ fn weekday(text: &str) -> Option<Weekday> {
 }
 
 /// "MO", "2MO" or "-1MO".
-fn nth_weekday(text: &str) -> Option<(i64, Weekday)> {
+fn nth_weekday(text: &str) -> Option<(i64, i8)> {
     let text = text.trim();
     let (nth, day) = text.split_at_checked(text.len().checked_sub(2)?)?;
     let nth = if nth.is_empty() { 0 } else { signed(nth, 53)?[0] };
-    Some((nth, weekday(day)?))
+    Some((nth, weekday(day)?.to_monday_zero_offset()))
 }
 
 fn numbers(text: &str, allowed: RangeInclusive<i64>) -> Option<Vec<i64>> {
-    text.split(',').map(|n| n.trim().parse().ok().filter(|n| allowed.contains(n))).collect()
+    let numbers = text.split(',').map(|n| n.trim().parse().ok().filter(|n| allowed.contains(n)));
+    numbers.collect::<Option<_>>().map(sorted)
 }
 
 fn signed(text: &str, most: i64) -> Option<Vec<i64>> {
@@ -329,7 +391,8 @@ mod tests {
 
     /// The first times of a rule, as text.
     fn first(rule: &str, start: DateTime, count: usize) -> String {
-        let times = Rule::parse(rule).unwrap().expand(start, start, DateTime::MAX.min(start + 30.years()));
+        let mut budget = Budget::new(u32::MAX, u32::MAX);
+        let times = Rule::parse(rule).unwrap().expand(start, start, start + 30.years(), &mut budget).unwrap();
         let times: Vec<String> =
             times.iter().take(count).map(|at| at.strftime("%y%m%d-%H%M").to_string()).collect();
         times.join(" ")
@@ -371,11 +434,49 @@ mod tests {
         ] {
             assert!(Rule::parse(rule).is_none(), "{rule}");
         }
-        let never = Rule::parse("FREQ=YEARLY;INTERVAL=65535;BYMONTH=2;BYMONTHDAY=31").unwrap();
-        assert_eq!(never.expand(DateTime::MIN, DateTime::MIN, DateTime::MAX), []);
+        let mut budget = Budget::new(100_000, 100_000);
+        let mut times = |rule: &str, start| {
+            Rule::parse(rule).unwrap().expand(start, DateTime::MIN, DateTime::MAX, &mut budget)
+        };
+        let never = "FREQ=YEARLY;INTERVAL=65535;BYMONTH=2;BYMONTHDAY=31";
+        assert_eq!(times(never, DateTime::MIN), Some(Vec::new()));
         for unit in ["YEARLY", "MONTHLY", "WEEKLY", "DAILY"] {
-            let rule = Rule::parse(&format!("FREQ={unit};INTERVAL=0")).unwrap();
-            assert!(rule.expand(DateTime::MAX, DateTime::MIN, DateTime::MAX).len() <= 1, "{unit}");
+            let found = times(&format!("FREQ={unit};INTERVAL=0"), DateTime::MAX);
+            assert!(found.unwrap().len() <= 1, "{unit}");
         }
+    }
+
+    #[test]
+    fn endless_rules_stop_at_the_budget() {
+        let list = |to: i64| (0..to).map(|n| n.to_string()).collect::<Vec<_>>().join(",");
+        let all = format!("BYHOUR={};BYMINUTE={};BYSECOND={}", list(24), list(60), list(60));
+        let start = date(1, 1, 1).at(0, 0, 0, 0);
+        let (low, high) = (date(2026, 1, 1).at(0, 0, 0, 0), date(2026, 1, 3).at(0, 0, 0, 0));
+        for rule in [
+            "FREQ=SECONDLY".to_string(),
+            "FREQ=HOURLY;COUNT=4294967295".to_string(),
+            "FREQ=HOURLY;COUNT=1;BYMONTH=2;BYMONTHDAY=31".to_string(),
+            format!("FREQ=YEARLY;BYDAY=MO,TU,WE,TH,FR,SA,SU;{all}"),
+            format!("FREQ=YEARLY;COUNT=4294967295;{all}"),
+            format!("FREQ=MONTHLY;BYYEARDAY=1,2,3,4;{all}"),
+        ] {
+            let mut budget = Budget::new(100_000, 150_000);
+            let rule = Rule::parse(&rule).unwrap();
+            assert_eq!(rule.expand(start, low, high, &mut budget), None);
+            assert!(budget.is_over());
+            assert!(budget.total >= 50_000, "one series took more than its part");
+            budget.next_series();
+            assert!(!budget.is_over());
+        }
+        // Without a count, the years before cost nothing.
+        let mut budget = Budget::new(1000, 1000);
+        let daily = Rule::parse("FREQ=DAILY").unwrap();
+        assert_eq!(daily.expand(start, low, high, &mut budget).unwrap().len(), 3);
+        // The last second of a year, out of 31 million.
+        let at_end =
+            Rule::parse(&format!("FREQ=YEARLY;BYDAY=MO,TU,WE,TH,FR,SA,SU;BYSETPOS=-1;{all}")).unwrap();
+        let mut budget = Budget::new(2000, 2000);
+        let found = at_end.expand(low, low, high + 1.years(), &mut budget).unwrap();
+        assert_eq!(found, [date(2026, 12, 31).at(23, 59, 59, 0)]);
     }
 }

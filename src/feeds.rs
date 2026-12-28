@@ -6,15 +6,18 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::ptr;
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::config::Config;
-use crate::event::{Details, Event, MAX_EVENTS, Reading, SourceError, carried, previous_events, sort};
+use crate::event::{
+    Details, Event, MAX_EVENTS, Meeting, Reading, SourceError, carried, previous_events, sort,
+};
 use crate::http::{self, Failure};
-use crate::ical::{Component, Occurrence, occurrences, unfold};
+use crate::ical::{Component, read_series, unfold};
 use crate::inject::TEST_CALENDAR;
 use crate::text::short;
 use crate::{cache, msg};
@@ -50,45 +53,62 @@ pub fn read_text(text: &str, index: usize, key: &str, window: (i64, i64)) -> Opt
     let calendars = Component::parse(&text);
     let name = calendars.children("VCALENDAR").next()?.text("X-WR-CALNAME");
     let name = if name.is_empty() { format!("ICS {index}") } else { name };
-    let expansion = occurrences(&calendars, window);
+
+    let mut events = Vec::new();
+    let (mut is_capped, mut series_capped) = (false, false);
+    let left_out = read_series(&calendars, window, |series| {
+        // Cut the series, never the feed.
+        series_capped |= series.len() > MAX_EVENTS;
+        // Its components: the series itself, and those that change a part of it.
+        let mut meetings = HashMap::new();
+        for occurrence in series.iter().take(MAX_EVENTS) {
+            let (component, all_day) = (occurrence.component, occurrence.start.is_date);
+            let meeting = meetings
+                .entry((ptr::from_ref(component), all_day))
+                .or_insert_with(|| meeting(component, all_day, &name, key));
+            if let Some(meeting) = meeting {
+                events.push(meeting.at(occurrence.start.epoch(), occurrence.end.epoch()));
+            }
+        }
+        if events.len() > 2 * MAX_PER_FEED {
+            keep_first(&mut events);
+            is_capped = true;
+        }
+    });
 
     let mut notes = Vec::new();
-    let mut per_series: HashMap<String, usize> = HashMap::new();
-    let mut series_capped = false;
-    let mut events = Vec::new();
-    for occurrence in &expansion.occurrences {
-        let uid = occurrence.component.text("UID");
-        let seen = per_series.entry(uid).or_default();
-        *seen += 1;
-        if *seen > MAX_EVENTS {
-            // Cut the series, never the feed.
-            series_capped = true;
-        } else if let Some(event) = to_event(occurrence, &name, key) {
-            events.push(event);
-        }
-    }
     if events.len() > MAX_PER_FEED {
-        sort(&mut events);
-        events.truncate(MAX_PER_FEED);
+        keep_first(&mut events);
+        is_capped = true;
+    }
+    if is_capped {
         notes.push(msg!("srcCapped", index, MAX_PER_FEED));
     }
-    if expansion.runaway > 0 {
-        notes.push(msg!("srcRunaway", index, expansion.runaway));
+    if left_out.runaway > 0 {
+        notes.push(msg!("srcRunaway", index, left_out.runaway));
+    }
+    if left_out.too_much_work > 0 {
+        notes.push(msg!("srcTooMuchWork", index, left_out.too_much_work));
     }
     if series_capped {
         notes.push(msg!("srcSeriesCapped", index, MAX_EVENTS));
     }
-    let malformed = expansion.malformed > 0;
+    let malformed = left_out.malformed > 0;
     let trouble = if malformed { vec![msg!("srcSeriesSkipped", index)] } else { Vec::new() };
     Some(Feed { name, events, notes, trouble })
 }
 
-fn to_event(occurrence: &Occurrence, calendar: &str, key: &str) -> Option<Event> {
-    let component = occurrence.component;
+fn keep_first(events: &mut Vec<Event>) {
+    sort(events);
+    events.truncate(MAX_PER_FEED);
+}
+
+/// None for a meeting that is cancelled.
+fn meeting(component: &Component, all_day: bool, calendar: &str, key: &str) -> Option<Meeting> {
     if component.text("STATUS").trim().eq_ignore_ascii_case("CANCELLED") {
         return None;
     }
-    let details = Details {
+    Some(Meeting::new(&Details {
         uid: &component.text("UID"),
         title: &component.text("SUMMARY"),
         location: &component.text("LOCATION"),
@@ -97,11 +117,10 @@ fn to_event(occurrence: &Occurrence, calendar: &str, key: &str) -> Option<Event>
         google_conference: &component.text("X-GOOGLE-CONFERENCE"),
         calendar,
         calendar_uid: key,
-        all_day: occurrence.start.is_date,
+        all_day,
         // Only an account knows which attendee the user is.
         declined: false,
-    };
-    Some(Event::new(&details, occurrence.start.epoch(), occurrence.end.epoch()))
+    }))
 }
 
 fn download(url: &str, index: usize, key: &str, left: Duration, window: (i64, i64)) -> Result<Feed, String> {
@@ -255,6 +274,72 @@ pub fn read(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a feed with this text in it holds from 28 to 30 December 2026.
+    fn read(inside: &str) -> Feed {
+        let good = "BEGIN:VEVENT\nUID:good\nSUMMARY:Good\nDTSTART:20261228T100000Z\nEND:VEVENT\n";
+        let text = format!("BEGIN:VCALENDAR\n{inside}{good}END:VCALENDAR\n");
+        let feed = read_text(&text, 1, "ics-a", (1_798_416_000, 1_798_588_800)).unwrap();
+        assert_eq!(feed.events.iter().filter(|event| event.title == "Good").count(), 1, "the others stay");
+        assert_eq!(feed.trouble, [""; 0]);
+        feed
+    }
+
+    #[test]
+    fn too_much_work_is_left_out_and_reported() {
+        let zone = |rule: &str| {
+            format!(
+                "BEGIN:VTIMEZONE\nTZID:Odd\nBEGIN:STANDARD\nDTSTART:19700101T000000\nTZOFFSETTO:+0100\n\
+                 RRULE:{rule}\nEND:STANDARD\nEND:VTIMEZONE\n"
+            )
+        };
+        let event = |start: &str, rule: &str| {
+            format!("BEGIN:VEVENT\nUID:a\nSUMMARY:Odd\nDTSTART{start}\nRRULE:{rule}\nEND:VEVENT\n")
+        };
+        let in_zone = event(";TZID=Odd:20261228T120000", "FREQ=DAILY;COUNT=1");
+        assert_eq!(read(&(zone("FREQ=YEARLY") + &in_zone)).events.len(), 2);
+
+        for text in [
+            zone("FREQ=SECONDLY") + &in_zone,
+            zone("FREQ=HOURLY") + &in_zone,
+            event(":00010101T000000Z", "FREQ=HOURLY;COUNT=4294967295"),
+        ] {
+            let feed = read(&text);
+            // Not at a wrong time either.
+            assert_eq!(feed.events.len(), 1, "{text}");
+            assert_eq!(feed.notes, [msg!("srcTooMuchWork", 1, 1)], "{text}");
+        }
+        // Series that are fine one by one, but too many.
+        let one = event(":00010101T000000Z", "FREQ=DAILY;COUNT=40000");
+        let many: String = (0..100).map(|n| one.replace("UID:a", &format!("UID:{n}"))).collect();
+        assert_eq!(read(&many).notes.len(), 1);
+    }
+
+    #[test]
+    fn a_full_feed_keeps_its_first_meetings() {
+        // 480 a day in each series, the later days first.
+        let list = |to: i32| (0..to).map(|n| n.to_string()).collect::<Vec<_>>().join(",");
+        let rule = format!("FREQ=DAILY;COUNT=480;BYHOUR={};BYMINUTE={}", list(24), list(20));
+        let event = |n: usize, day: usize| {
+            format!(
+                "BEGIN:VEVENT\nUID:{n}\nSUMMARY:{day}\nDTSTART:202612{day}T000000Z\nRRULE:{rule}\nEND:VEVENT\n"
+            )
+        };
+        let feed = read(&(0..12).map(|n| event(n, 29 - n / 6)).collect::<String>());
+        assert_eq!(feed.events.len(), MAX_PER_FEED);
+        assert!(feed.events.iter().all(|event| event.title != "29"));
+        assert_eq!(feed.notes, [msg!("srcCapped", 1, MAX_PER_FEED)]);
+    }
+
+    #[test]
+    fn nested_components_do_not_fill_the_stack() {
+        for name in ["X", "VCALENDAR"] {
+            let (open, close) = (format!("BEGIN:{name}\n"), format!("END:{name}\n"));
+            let depth = 200_000;
+            assert_eq!(read(&(open.repeat(depth) + &close.repeat(depth))).events.len(), 1);
+            assert!(Component::parse(&open.repeat(depth)).children("VEVENT").next().is_none());
+        }
+    }
 
     #[test]
     fn a_copy_counts_while_it_is_new_and_reaches_far_enough() {

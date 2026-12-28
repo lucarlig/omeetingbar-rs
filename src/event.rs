@@ -55,40 +55,69 @@ pub struct Details<'a> {
     pub declined: bool,
 }
 
+/// The part of an id that all occurrences share.
+fn id_base(uid: &str, title: &str) -> Sha1 {
+    let key = if uid.is_empty() { ["~", title] } else { ["", uid] };
+    Sha1::new_with_prefix(key.concat())
+}
+
 /// The same for the same occurrence on every run, or the alert fires again.
-pub fn event_id(uid: &str, start: i64, title: &str) -> String {
-    let key = if uid.is_empty() { format!("~{title}@{start}") } else { format!("{uid}@{start}") };
-    let digest = Sha1::digest(key.as_bytes());
+fn occurrence_id(base: &Sha1, start: i64) -> String {
+    let digest = base.clone().chain_update(format!("@{start}")).finalize();
     digest.iter().take(8).fold(String::new(), |mut id, byte| {
         let _ = write!(id, "{byte:02x}");
         id
     })
 }
 
-impl Event {
-    pub fn new(details: &Details, start: i64, end: i64) -> Self {
-        let end = end.max(start);
+pub fn event_id(uid: &str, start: i64, title: &str) -> String {
+    occurrence_id(&id_base(uid, title), start)
+}
+
+/// A meeting before it has a time. Its texts are read once, however often it
+/// repeats.
+pub struct Meeting {
+    event: Event,
+    id_base: Sha1,
+}
+
+impl Meeting {
+    pub fn new(details: &Details) -> Self {
         let (url, join_rule) = pick_join_url(
             details.conference,
             details.google_conference,
             details.location,
             details.description,
         );
-        Event {
-            id: event_id(details.uid, start, details.title),
+        let event = Event {
+            id: String::new(),
             title: short(details.title, 200),
-            start,
-            end,
+            start: 0,
+            end: 0,
             all_day: details.all_day,
             declined: details.declined,
             url,
             calendar: short(details.calendar, 120),
             location: short(details.location, 200),
             calendar_uid: uid_key(details.calendar_uid),
-            date: details.all_day.then(|| nearest_local_date(start)),
-            end_date: details.all_day.then(|| nearest_local_date(end)),
+            date: None,
+            end_date: None,
             join_rule,
-        }
+        };
+        Meeting { event, id_base: id_base(details.uid, details.title) }
+    }
+
+    pub fn at(&self, start: i64, end: i64) -> Event {
+        let end = end.max(start);
+        let id = occurrence_id(&self.id_base, start);
+        let date = |epoch: i64| self.event.all_day.then(|| nearest_local_date(epoch));
+        Event { id, start, end, date: date(start), end_date: date(end), ..self.event.clone() }
+    }
+}
+
+impl Event {
+    pub fn new(details: &Details, start: i64, end: i64) -> Self {
+        Meeting::new(details).at(start, end)
     }
 
     pub fn is_from_feed(&self) -> bool {

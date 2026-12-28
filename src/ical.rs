@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use crate::repeat::{Every, Rule};
+use crate::repeat::{Budget, Every, Rule};
 use jiff::SignedDuration;
 use jiff::civil::{Date, DateTime, Time as Clock};
 use jiff::tz::TimeZone;
@@ -61,6 +61,10 @@ pub struct Component<'a> {
     children: Vec<Component<'a>>,
 }
 
+/// How deep the parts of a time zone lie, which are the deepest that are read.
+/// Without a limit, a feed could nest components until the stack is full.
+const MAX_DEPTH: usize = 3;
+
 impl<'a> Component<'a> {
     /// Every component of an unfolded text, under one nameless root. Lines that
     /// are no property, and an END without its BEGIN, are passed over.
@@ -72,7 +76,9 @@ impl<'a> Component<'a> {
             } else if property.name.eq_ignore_ascii_case("END") {
                 if open.last().is_some_and(|last| last.is(property.value.trim())) && open.len() > 1 {
                     let done = open.pop().unwrap_or_default();
-                    open.last_mut().expect("the root stays").children.push(done);
+                    if open.len() <= MAX_DEPTH {
+                        open.last_mut().expect("the root stays").children.push(done);
+                    }
                 }
             } else if let Some(last) = open.last_mut() {
                 last.properties.push(property);
@@ -81,8 +87,9 @@ impl<'a> Component<'a> {
         // A feed cut off in the middle keeps what is complete.
         while open.len() > 1 {
             let mut cut = open.pop().unwrap_or_default();
+            let is_read = open.len() <= MAX_DEPTH;
             let parent = open.last_mut().expect("the root stays");
-            if cut.is("VCALENDAR") {
+            if cut.is("VCALENDAR") && is_read {
                 parent.children.push(cut);
             } else {
                 parent.children.append(&mut cut.children);
@@ -181,13 +188,15 @@ impl Zone {
         if let Some((_, iana)) = WINDOWS_ZONES.iter().find(|(windows, _)| *windows == name) {
             return find(iana);
         }
-        name.match_indices('/').find_map(|(at, _)| find(&name[at + 1..]))
+        // An IANA name has two slashes at most.
+        let starts: Vec<usize> = name.rmatch_indices('/').take(3).map(|(at, _)| at + 1).collect();
+        starts.iter().rev().find_map(|start| find(&name[*start..]))
     }
 }
 
 fn offset_at(changes: &[Change], passed: impl Fn(&Change) -> bool) -> SignedDuration {
-    let last = changes.iter().rev().find(|change| passed(change));
-    last.or(changes.first()).map_or(SignedDuration::ZERO, |change| change.offset)
+    let last = changes.partition_point(passed).saturating_sub(1);
+    changes.get(last).map_or(SignedDuration::ZERO, |change| change.offset)
 }
 
 /// "+0130" or "-053045".
@@ -198,28 +207,46 @@ fn parse_offset(text: &str) -> Option<SignedDuration> {
     Some(SignedDuration::from_secs(if text.starts_with('-') { -seconds } else { seconds }))
 }
 
+/// Enough for the rules of two time zones that go back to 1601, as Outlook's do.
+const ZONE_STEPS: u32 = 200_000;
+
 struct Zones<'a> {
-    named: HashMap<&'a str, Zone>,
+    /// None for a zone that is too much work: a guess would show its meetings at
+    /// a wrong time.
+    named: HashMap<&'a str, Option<Zone>>,
 }
 
 impl<'a> Zones<'a> {
     fn read(calendars: &Component<'a>, until: DateTime) -> Self {
-        let mut named = HashMap::new();
+        let mut named: HashMap<&str, Option<Zone>> = HashMap::new();
+        let mut budget = Budget::new(ZONE_STEPS, 10 * ZONE_STEPS);
         for zone in calendars.children("VCALENDAR").flat_map(|calendar| calendar.children("VTIMEZONE")) {
             let name = zone.raw("TZID");
-            if let Some(zone) = Zone::known(name).or_else(|| custom_zone(zone, until)) {
-                named.entry(name).or_insert(zone);
+            if named.get(name).is_some_and(Option::is_some) {
+                continue;
+            }
+            budget.next_series();
+            let zone = Zone::known(name).or_else(|| custom_zone(zone, until, &mut budget));
+            if zone.is_some() || budget.is_over() {
+                named.insert(name, zone);
             }
         }
         Zones { named }
     }
 
     fn find(&self, name: &str) -> Option<Zone> {
-        self.named.get(name).cloned().or_else(|| Zone::known(name))
+        self.named.get(name).cloned().unwrap_or_else(|| Zone::known(name))
+    }
+
+    /// True for an event with a time in a zone that is too much work.
+    fn are_missing_for(&self, event: &Component) -> bool {
+        let mut names = event.properties.iter().filter_map(|property| property.param("TZID"));
+        names.any(|name| self.named.get(name).is_some_and(Option::is_none))
     }
 }
 
-fn custom_zone(zone: &Component, until: DateTime) -> Option<Zone> {
+/// None for a zone that is malformed, or beyond the budget.
+fn custom_zone(zone: &Component, until: DateTime, budget: &mut Budget) -> Option<Zone> {
     let mut changes = Vec::new();
     for observance in &zone.children {
         let offset = parse_offset(observance.raw("TZOFFSETTO"))?;
@@ -228,7 +255,7 @@ fn custom_zone(zone: &Component, until: DateTime) -> Option<Zone> {
         let mut walls = vec![first];
         if let Some(rule) = observance.all("RRULE").next().and_then(|rule| Rule::parse(rule.value)) {
             let end = rule.until.map_or(until, |end| end.saturating_add(before).min(until));
-            walls.extend(rule.expand(first, first, end));
+            walls.extend(rule.expand(first, first, end, budget)?);
         }
         let zoneless = Zones { named: HashMap::new() };
         walls.extend(times(observance, "RDATE", &zoneless)?.into_iter().map(|(time, _)| time.wall));
@@ -382,9 +409,6 @@ enum Verdict {
     Gone,
 }
 
-/// The most steps the expansion may walk for a rule in minutes or seconds.
-const MAX_WALK: i64 = 200_000;
-
 fn verdict(rule: &Rule, start: Option<i64>, window: (i64, i64)) -> Verdict {
     if rule.every > Every::Minute {
         return Verdict::Keep;
@@ -401,16 +425,18 @@ fn verdict(rule: &Rule, start: Option<i64>, window: (i64, i64)) -> Verdict {
         return Verdict::Gone;
     }
     let first = start.map_or(window.0, |start| start.max(window.0));
-    let steps = |from: i64| (end - from).div_euclid(step) + 1;
-    if usize::try_from(steps(first)).is_ok_and(|steps| steps > MAX_EVENTS)
-        || start.is_some_and(|start| steps(start) > MAX_WALK)
-    {
-        return Verdict::Runaway;
+    let steps = (end - first).div_euclid(step) + 1;
+    if usize::try_from(steps).is_ok_and(|steps| steps > MAX_EVENTS) {
+        Verdict::Runaway
+    } else {
+        Verdict::Keep
     }
-    Verdict::Keep
 }
 
 // --- series -----------------------------------------------------------------
+
+/// Enough for a daily meeting with a COUNT that began 100 years ago.
+const SERIES_STEPS: u32 = 1_000_000;
 
 /// One VEVENT with its times read.
 struct Entry<'c, 'a> {
@@ -487,13 +513,15 @@ impl Occurrence<'_, '_> {
     }
 }
 
-/// The occurrences of one series, or None when it is malformed. `entries` share
-/// a UID: at most one is the series, the others replace single occurrences.
+/// The occurrences of one series, or None when it is malformed or beyond the
+/// budget. `components` share a UID: at most one is the series, the others replace
+/// single occurrences. More than `MAX_EVENTS` are not looked for.
 #[expect(clippy::too_many_lines, reason = "one step after the other, on the same data")]
 fn expand<'c, 'a>(
     components: &[&'c Component<'a>],
     zones: &Zones,
     span: (DateTime, DateTime),
+    budget: &mut Budget,
 ) -> Option<Vec<Occurrence<'c, 'a>>> {
     let mut series: Option<Entry> = None;
     let mut changes: Vec<Entry> = Vec::new();
@@ -561,7 +589,8 @@ fn expand<'c, 'a>(
                 None => until,
             });
             last_until = last_until.max(until);
-            walls.extend(rule.expand(start.wall, low, until.map_or(high, |until| until.min(high))));
+            let high = until.map_or(high, |until| until.min(high));
+            walls.extend(rule.expand(start.wall, low, high, budget)?);
         }
         if last_until.is_none_or(|until| start.wall <= until) {
             walls.push(start.wall);
@@ -584,8 +613,8 @@ fn expand<'c, 'a>(
                 let change = &changes[index];
                 change.occurrence(change.start.clone(), change.end.clone())
             } else {
-                let source = future.iter().rev().find(|change| change.replaces[0] < ids[0]);
-                let source = source.copied().unwrap_or(series);
+                let earlier = future.partition_point(|change| change.replaces[0] < ids[0]);
+                let source = earlier.checked_sub(1).map_or(series, |last| future[last]);
                 let length = ids.iter().rev().find_map(|id| lengths.get(id).copied());
                 let length = length.unwrap_or_else(|| source.start.until(&source.end));
                 let is_date = series.start.is_date;
@@ -595,6 +624,9 @@ fn expand<'c, 'a>(
             };
             if occurrence.is_within(span) {
                 found.push(occurrence);
+                if found.len() > MAX_EVENTS {
+                    return Some(found);
+                }
             }
         }
     }
@@ -619,25 +651,35 @@ fn in_zone(time: Time, zone: Option<&Zone>) -> Time {
     }
 }
 
+/// How many series were left out, and why.
 #[derive(Default)]
-pub struct Expansion<'c, 'a> {
-    pub occurrences: Vec<Occurrence<'c, 'a>>,
+pub struct LeftOut {
     pub runaway: usize,
+    pub too_much_work: usize,
     pub malformed: usize,
 }
 
-/// Every occurrence in the window, in the order of the feed.
-pub fn occurrences<'c, 'a>(calendars: &'c Component<'a>, window: (i64, i64)) -> Expansion<'c, 'a> {
+/// Hands over the occurrences in the window, one series after the other, in the
+/// order of the feed.
+pub fn read_series<'c, 'a>(
+    calendars: &'c Component<'a>,
+    window: (i64, i64),
+    mut take: impl FnMut(Vec<Occurrence<'c, 'a>>),
+) -> LeftOut {
     let utc = |epoch: i64| TimeZone::UTC.to_datetime(timestamp(epoch));
     let span = (utc(window.0), utc(window.1));
     let zones = Zones::read(calendars, span.1.saturating_add(DAY * 400));
-    let mut out = Expansion::default();
+    let mut out = LeftOut::default();
     let mut order: Vec<Vec<&Component>> = Vec::new();
     let mut by_uid: HashMap<String, usize> = HashMap::new();
     for event in calendars.children("VCALENDAR").flat_map(|calendar| calendar.children("VEVENT")) {
         let rules: Vec<Option<Rule>> = event.all("RRULE").map(|rule| Rule::parse(rule.value)).collect();
         if rules.iter().any(Option::is_none) {
             out.malformed += 1;
+            continue;
+        }
+        if zones.are_missing_for(event) {
+            out.too_much_work += 1;
             continue;
         }
         let start = time(event, "DTSTART", &zones).map(|time| time.epoch());
@@ -661,9 +703,12 @@ pub fn occurrences<'c, 'a>(calendars: &'c Component<'a>, window: (i64, i64)) -> 
             order[index].push(event);
         }
     }
+    let mut budget = Budget::new(SERIES_STEPS, 50 * SERIES_STEPS);
     for components in &order {
-        match expand(components, &zones, span) {
-            Some(found) => out.occurrences.extend(found),
+        budget.next_series();
+        match expand(components, &zones, span, &mut budget) {
+            Some(found) => take(found),
+            None if budget.is_over() => out.too_much_work += 1,
             None => out.malformed += 1,
         }
     }

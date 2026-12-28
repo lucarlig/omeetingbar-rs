@@ -87,6 +87,11 @@ pub static MESSAGES: &[(&str, &str, &str)] = &[
         "Source %d: series with more than %d occurrences in the window truncated",
     ),
     (
+        "srcTooMuchWork",
+        "Quelle %d: nur teilweise gelesen, Serien mit zu vielen Wiederholungen übersprungen (%d)",
+        "Source %d: read in part only, series with too many repeats skipped (%d)",
+    ),
+    (
         "srcRunaway",
         "Quelle %d: Serien im Minuten- oder Sekundentakt übersprungen (%d)",
         "Source %d: series repeating every minute or second skipped (%d)",
